@@ -6,7 +6,7 @@
 ## 入手
 
 配布は GitHub の Releases で行います。
-[v1.0.0 のリリースページ](https://github.com/nanachi772/hachiware-terminal/releases/tag/v1.0.0) を開き、Assets にある `hachiware-v1.0.0.zip` をダウンロードして展開してください。
+[v1.1.0 のリリースページ](https://github.com/nanachi772/hachiware-terminal/releases/tag/v1.1.0) を開き、Assets にある `hachiware-v1.1.0.zip` をダウンロードして展開してください。
 展開してできた `hachiware` フォルダの中身が、この手順の対象です。この INSTALL.md 自体も、そのフォルダに含まれています。
 
 ## 中身

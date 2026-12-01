@@ -37,8 +37,8 @@ Claude Code などの CLI エージェントを Windows で運用するための
 
 配布は GitHub の Releases で行います。
 
-1. [Releases](https://github.com/nanachi772/hachiware-terminal/releases) から最新版を開きます（v1.0.0 は [v1.0.0 のリリースページ](https://github.com/nanachi772/hachiware-terminal/releases/tag/v1.0.0) です）
-2. Assets にある `hachiware-v1.0.0.zip` をダウンロードして展開します
+1. [Releases](https://github.com/nanachi772/hachiware-terminal/releases) から最新版を開きます（v1.1.0 は [v1.1.0 のリリースページ](https://github.com/nanachi772/hachiware-terminal/releases/tag/v1.1.0) です）
+2. Assets にある `hachiware-v1.1.0.zip` をダウンロードして展開します
 3. 展開してできた `hachiware` フォルダを、好きな場所に置きます
 
 インストーラーはありません。配布フォルダをそのまま好きな場所に置いて使います。

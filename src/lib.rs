@@ -10,6 +10,7 @@ pub mod proto;
 pub mod pty;
 pub mod termlog;
 pub mod tpl;
+pub mod trigger;
 pub mod restore;
 pub mod usage;
 pub mod usage_api;

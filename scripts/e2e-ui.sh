@@ -810,4 +810,102 @@ J4="$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p97-jp-find.png --sid 
 chk p97-japanese-find-and-replace "$(echo "$J4" | grep -a '^state ')" '^state step=final text=ももとみかん caret=2 .*find=open:1:りんご:もも:0 '
 $UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p96-keys.png" --sid 1 --settings --keypick 28 2>/dev/null
 chk p96-settings-shows-the-prod96-rows "$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p96-hits.png --sid 1 --settings --keypick 28 --dump-hits 2>&1 | grep -a '^hit ')" '^hit .* key_row 28$'
+# --- prod98: the @ file / $ skill / / command lists in the chat box. HACHIWARE_TRIGGER_HOME replaces ~ so the real ~/.claude is never read.
+P98H="$R/data-test-ui$SFX/p98home"; P98P="$R/data-test-ui$SFX/p98proj"
+mkdir -p "$P98H/.claude/skills/review" "$P98P/.claude/skills/review" "$P98P/.claude/skills/deploy" "$P98P/.claude/commands/ops" "$P98P/src"
+printf -- '---\nname: review\ndescription: user level\n---\n' > "$P98H/.claude/skills/review/SKILL.md"
+printf -- '---\nname: review\ndescription: project copy\n---\n' > "$P98P/.claude/skills/review/SKILL.md"
+printf -- '---\nname: deploy\ndescription: >\n  ship it\n  now\n---\n' > "$P98P/.claude/skills/deploy/SKILL.md"
+printf -- '---\ndescription: restart it\n---\n' > "$P98P/.claude/commands/ops/restart.md"
+: > "$P98P/src/main.rs"; : > "$P98P/src/lib.rs"; : > "$P98P/README.md"
+export HACHIWARE_TRIGGER_HOME="$P98H"
+P98S=$($C req "{\"cmd\":\"new\",\"name\":\"p98\",\"template\":\"fake\",\"cwd\":\"$P98P\"}" | sed 's/.*"sid":\([0-9]*\).*/\1/')
+p98() { $UI ${THEME:+--theme $THEME} --png "data-test-ui$SFX/p98-$1.png" --sid $P98S --keys "$2" --dump-state 2>&1 | grep -a '^state '; }
+chk p98-at-lists-the-session-folder-files "$(p98 at 'type:see @')" '^state step=final text=see @ .* pick=File::6:0:README.md '
+chk p98-at-filters-then-tab-inserts-the-relative-path "$(p98 at2 'type:see @mai;Tab')" '^state step=final text=see @src/main.rs  .* pick=- '
+chk p98-at-inside-a-word-is-not-a-trigger "$(p98 at3 'type:a@')" '^state step=final text=a@ .* pick=- '
+chk p98-dollar-lists-skills-once-per-name "$(p98 sk 'type:$')" '^state step=final text=\$ .* pick=Skill::2:0:deploy '
+chk p98-dollar-choice-becomes-slash-name "$(p98 sk2 'type:$rev;Tab')" '^state step=final text=/review  .* pick=- '
+chk p98-mid-text-dollar-stays-literal-and-says-so "$(p98 sk3 'type:run $')" '^state step=final text=run \$ .* pick=- status=.*先頭'
+chk p98-slash-lists-custom-and-four-builtins "$(p98 cm 'type:/')" '^state step=final text=/ .* pick=Command::5:0:ops:restart '
+chk p98-slash-hides-clear-and-model "$(p98 cm2 'type:/cl')" '^state step=final text=/cl .* pick=Command:cl:0:0:-'
+chk p98-slash-clear-typed-by-hand-passes-through "$(p98 cm3 'type:/clear')" '^state step=final text=/clear .* pick=Command:clear:0:0:-'
+chk p98-slash-down-then-enter-chooses "$(p98 cm4 'type:/co;Down;key:Enter')" '^state step=final text=/compact  .* pick=- '
+chk p98-esc-closes-the-list-and-keeps-the-text "$(p98 cm5 'type:/co;Esc')" '^state step=final text=/co .* pick=- '
+chk p98-ime-commit-never-opens-a-list "$(p98 ime 'ime:メール@')" '^state step=final text=メール@ .* pick=- '
+chk p99-ime-multi-char-commit-ending-on-a-head-slash-says-why "$(p98 imem 'ime: /')" '^state step=final text= / .* pick=- status=IME'
+chk p99-ime-lone-key-slash-counts-as-typed "$(p98 imes 'ime:/')" '^state step=final text=/ .* pick=Command::5:0:ops:restart '
+chk p99-ime-lone-fullwidth-dollar-becomes-the-trigger "$(p98 imef 'ime:＄')" '^state step=final text=\$ .* pick=Skill::2:0:deploy '
+chk p98-tab-without-a-list-is-still-completion "$(p98 tab 'set:git st;Tab')" '^state step=final text=git st .* pick=- '
+# a big folder (this repo: dist/, evidence/, vendor/ ...): opening the list is quick and cut-offs are bounded
+T98=$(date +%s%N); B98="$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p98-big.png --sid 1 --keys 'type:@' --dump-state 2>&1 | grep -a '^state ')"; T98=$(( ($(date +%s%N) - T98) / 1000000 ))
+chk p98-big-folder-list-opens "$B98" '^state step=final text=@ .* pick=File::[1-9][0-9]*:0:'
+chk p98-big-folder-open-under-5s "$([ $T98 -lt 5000 ] && echo ok || echo "slow ${T98}ms")" '^ok$'
+echo "p98 big-folder run (process start + scan + render): ${T98} ms"
+# prod99: the REAL profile - no HACHIWARE_TRIGGER_HOME, so the home is resolved the way the shipped exe does it (USERPROFILE): $ and / must open with real data
+unset HACHIWARE_TRIGGER_HOME
+R99S="$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p99-real-skill.png --sid 1 --keys 'type:$' --dump-state 2>&1 | grep -a '^state ')"
+chk p99-real-home-dollar-lists-real-skills "$R99S" '^state step=final text=\$ .* pick=Skill::[1-9][0-9]*:0:'
+R99C="$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p99-real-slash.png --sid 1 --keys 'type:/' --dump-state 2>&1 | grep -a '^state ')"
+chk p99-real-home-slash-lists-the-four-builtins-at-least "$R99C" '^state step=final text=/ .* pick=Command::[4-9]:0:'
+chk p99-real-home-slash-down-tab-chooses-a-builtin "$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p99-real-slash2.png --sid 1 --keys 'type:/co;Tab' --dump-state 2>&1 | grep -a '^state ')" '^state step=final text=/co[a-z]* .* pick=- '
+# prod99: the list is opaque. Same project + same lists, one session with a long chat and one without: the panel's pixels must be identical
+export HACHIWARE_TRIGGER_HOME="$P98H"
+P99S=$($C req "{\"cmd\":\"new\",\"name\":\"p99\",\"template\":\"fake\",\"cwd\":\"$P98P\"}" | sed 's/.*"sid":\([0-9]*\).*/\1/')
+echo "p99 sessions: p98=$P98S p99=$P99S"
+for i in 1 2 3 4 5 6 7 8; do $C req "{\"cmd\":\"send\",\"sid\":$P99S,\"text\":\"history line $i with enough words to wrap across the chat column so that the area behind the list is full of text\"}" >/dev/null; $C watch 8 '"type":"result"' >/dev/null; done
+$UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p99-opaque-empty.png --sid $P98S --keys 'type:/' >/dev/null 2>&1
+$UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p99-opaque-history.png" --sid $P99S --keys 'type:/' >/dev/null 2>&1
+chk p99-list-is-opaque-over-a-long-chat "$(python -I - data-test-ui$SFX/p99-opaque-empty.png "$E/${PFX:-ui}-p99-opaque-history.png" 2>&1 <<'PYOPAQUE'
+# prod99 e2e helper: the candidate list must hide the chat behind it. Two renders of the SAME list over different chats
+# (one empty, one long) must agree on every pixel inside the list panel. The panel is found in each image as the box
+# whose top and bottom outline rows are long bright horizontal runs (the lists are the only such lines above the input box).
+import sys
+from PIL import Image, ImageChops
+def panel(img):
+    w, h = img.size; px = img.load(); rows = []
+    for y in range(300, h - 60):
+        run = best = x0 = bx = 0
+        for x in range(w):
+            if sum(px[x, y]) > 390:
+                if run == 0: x0 = x
+                run += 1
+                if run > best: best, bx = run, x0
+            else: run = 0
+        if best >= 600: rows.append((y, bx, best))
+    if len(rows) < 2: return None
+    return rows[0][1], rows[0][0], rows[0][1] + rows[0][2], rows[-1][0]
+a, b = Image.open(sys.argv[1]).convert("RGB"), Image.open(sys.argv[2]).convert("RGB")
+pa, pb = panel(a), panel(b)
+if not pa or not pb: print("FAIL panel outline not found", pa, pb); sys.exit(0)
+ia, ib = (pa[0] + 6, pa[1] + 6, pa[2] - 6, pa[3] - 3), (pb[0] + 6, pb[1] + 6, pb[2] - 6, pb[3] - 3)
+if (ia[2] - ia[0], ia[3] - ia[1]) != (ib[2] - ib[0], ib[3] - ib[1]): print("FAIL panel sizes differ", pa, pb); sys.exit(0)
+d = ImageChops.difference(a.crop(ia), b.crop(ib)).convert("L").point(lambda v: 255 if v > 8 else 0).getbbox()
+print(("FAIL panel pixels differ at " + str(d)) if d else "OK panel interior identical over an empty chat and a long chat " + str(pa))
+PYOPAQUE
+)" '^OK '
+unset HACHIWARE_TRIGGER_HOME
+# --- prod100: plain arrow keys move the caret (KEYDOWN -> WM_CHAR through --keys), and the drawn caret / IME anchor follows
+ar() { $UI ${THEME:+--theme $THEME} --png "data-test-ui$SFX/p100-$1.png" --sid 1 --keys "$2" --dump-state --dump-ime 2>&1; }
+chk p100-left-moves-one-character "$(ar l 'set:abc;Left' | grep -a '^state ')" '^state step=final text=abc caret=2 cbytes=2 '
+chk p100-left-right-roundtrip-then-type "$(ar lr 'set:abc;Left;Left;Right;type:X' | grep -a '^state ')" '^state step=final text=abXc caret=3 '
+chk p100-up-moves-between-lines-keeping-the-column "$(ar u 'set:abcd\nef\nghij;Up;Up' | grep -a '^state ')" '^state step=final text=abcd\\nef\\nghij caret=4 '
+chk p100-down-from-the-first-line "$(ar d 'set:abcd\nef\nghij;Ctrl+Home;Right;Right;Right;Down;Down' | grep -a '^state ')" '^state step=final text=abcd\\nef\\nghij caret=11 cbytes=11 '
+chk p100-japanese-columns-count-characters "$(ar jp 'set:あいう\nえ\nおかきく;Up;Up' | grep -a '^state ')" '^state step=final text=あいう\\nえ\\nおかきく caret=3 cbytes=9 '
+chk p100-arrow-keeps-history-out "$(ar h 'set:new;Up;Left' | grep -a '^state ')" '^state step=final text=new caret=2 '
+chk p100-list-open-down-chooses-left-edits "$(p98 arl 'type:/co;Down;Left')" '^state step=final text=/co caret=2 .* pick=Command:c:[0-9]*:[0-9]*:'
+# the drawn caret: the IME anchor (= where the caret bar is painted) moves left by one cell for Left and up by one row for Up
+X0=$(ar a0 'set:abc' | grep -a '^ime: ' | awk '{print $2}'); X1=$(ar a1 'set:abc;Left' | grep -a '^ime: ' | awk '{print $2}')
+chk p100-drawn-caret-follows-left "$([ -n "$X0" ] && [ "$X1" -lt "$X0" ] && echo ok || echo "x0=$X0 x1=$X1")" '^ok$'
+Y0=$(ar b0 'set:abc\ndef' | grep -a '^ime: ' | awk '{print $3}'); Y1=$(ar b1 'set:abc\ndef;Up' | grep -a '^ime: ' | awk '{print $3}')
+chk p100-drawn-caret-follows-up "$([ -n "$Y0" ] && [ "$Y1" -lt "$Y0" ] && echo ok || echo "y0=$Y0 y1=$Y1")" '^ok$'
+# --- prod101: Home / End / Delete (KEYDOWN -> WM_CHAR through --keys); multi-line and Japanese
+chk p101-home-goes-to-the-line-start "$(ar h1 'set:abc\ndef;Home' | grep -a '^state ')" '^state step=final text=abc\\ndef caret=4 '
+chk p101-end-goes-to-the-line-end "$(ar e1 'set:abc\ndef;Ctrl+Home;End' | grep -a '^state ')" '^state step=final text=abc\\ndef caret=3 '
+chk p101-delete-removes-the-next-character "$(ar d1 'set:abc;Ctrl+A;Delete' | grep -a '^state ')" '^state step=final text=bc caret=0 '
+chk p101-delete-at-a-line-end-joins-the-lines "$(ar d2 'set:abc\ndef;Ctrl+Home;End;Delete' | grep -a '^state ')" '^state step=final text=abcdef caret=3 '
+chk p101-delete-at-the-very-end-does-nothing "$(ar d3 'set:abc;Delete' | grep -a '^state ')" '^state step=final text=abc caret=3 '
+chk p101-japanese-home-end-delete "$(ar jp2 'set:あいう\nえお;Home;Delete;Ctrl+Home;End;Delete' | grep -a '^state ')" '^state step=final text=あいうお caret=3 cbytes=9 '
+chk p101-delete-in-an-open-list-edits-and-follows "$(p98 dl 'type:/cox;Left;Delete')" '^state step=final text=/co caret=3 .* pick=Command:co:'
+chk p101-home-closes-the-list-it-left "$(p98 hl 'type:/co;Home')" '^state step=final text=/co caret=0 .* pick=- '
 $C req '{"cmd":"shutdown"}' >/dev/null; sleep 0.5; kill $HP 2>/dev/null; cat data-test-ui$SFX/host.log; exit $fail

@@ -334,7 +334,15 @@ pub struct Buffer {
     pub jump: Option<Jump>,
     pub find: Option<Find>,
     pub note: String,                    // one line shown beside the input (search / completion / jump)
+    goal: Option<usize>,                 // prod100: the column (in characters) Up / Down try to keep across short lines; any other edit or move forgets it
+    pub pick: Option<Pick>,              // prod98: the open @ / $ / / candidate list (kept apart from `comp`: touch() clears that on every keystroke)
 }
+
+/// prod98: an open trigger list. `start` = byte offset of the trigger character in the text; the query is `text[start+1..caret]`.
+/// `items` was scanned once when the list opened; `shown` = indexes of the items matching the query (recomputed only when it changes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick { pub kind: crate::trigger::Kind, pub start: usize, pub items: Vec<crate::trigger::Item>, pub q: String, pub shown: Vec<usize>, pub sel: usize, pub cut: bool }
+pub const PICK_MAX: usize = 200; // matches kept per query (the list scrolls inside them)
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Jump { Forward, Back }
@@ -399,7 +407,7 @@ impl Buffer {
     pub fn from(text: &str) -> Buffer { let mut b = Buffer::default(); b.text = text.to_string(); b.caret = b.text.len(); b }
     pub fn set_text(&mut self, t: String) {
         self.text = t; self.caret = self.text.len(); self.undo.clear(); self.redo.clear();
-        self.hs = None; self.comp = None; self.comp_open = false; self.jump = None; self.find = None; self.note.clear();
+        self.hs = None; self.comp = None; self.comp_open = false; self.jump = None; self.find = None; self.note.clear(); self.pick = None;
         self.hp = self.hist.len(); self.draft = None; self.prefix = None;
     }
     pub fn clear(&mut self) { self.set_text(String::new()); }
@@ -424,6 +432,7 @@ impl Buffer {
     fn touch(&mut self) { self.leave_nav(); self.comp = None; self.comp_open = false; if self.hs.is_none() { self.note.clear(); } }
 
     fn snap(&mut self) {
+        self.goal = None;
         if self.undo.len() >= UNDO_MAX { self.undo.remove(0); }
         self.undo.push((self.text.clone(), self.caret));
         self.redo.clear();
@@ -438,6 +447,7 @@ impl Buffer {
         self.text.insert_str(self.caret, s);
         self.caret += s.len();
         self.find_fix(); // prod97 (R9): voice / paste can change the text while the panel is open
+        self.pick_sync(); // prod98: a paste / voice insert while a trigger list is open: the query follows it (or the list closes), so Enter never overwrites the pasted text
     }
 
     /// prod97 (R9): the find panel's byte offsets describe the text it last saw; after any other edit
@@ -497,6 +507,7 @@ impl Buffer {
             | ChatOp::WordBack | ChatOp::WordForward | ChatOp::BufferStart | ChatOp::BufferEnd => {}
             _ => self.touch(),
         }
+        self.goal = None;
         let r = self.apply_inner(op);
         self.find_fix(); // prod97 (R9): an edit while the find panel is open invalidates its offsets
         r
@@ -802,7 +813,7 @@ impl Buffer {
 
     pub fn complete(&mut self, cwd: &std::path::Path, history_only: bool) -> Vec<String> {
         self.clamp_caret();
-        self.comp = None; self.comp_open = false;
+        self.comp = None; self.comp_open = false; self.pick = None;
         let Some((start, end, cands)) = self.candidates(cwd, history_only) else { self.note = "補完対象がありません".into(); return Vec::new() };
         if cands.is_empty() { self.note = "補完候補がありません".into(); return Vec::new() }
         if cands.len() == 1 {
@@ -819,6 +830,7 @@ impl Buffer {
     }
     /// Alt+?: show the candidates without changing the text. With nothing computed yet, look them up now.
     pub fn preview(&mut self, cwd: &std::path::Path) -> Vec<String> {
+        self.pick = None;
         if self.comp.is_none() { if let Some((_, _, c)) = self.candidates(cwd, false) { self.comp = Some(c); } }
         let list = self.comp.clone().unwrap_or_default();
         self.comp_open = !list.is_empty();
@@ -925,6 +937,89 @@ impl Buffer {
         }
     }
 
+    // ---------------------------------------------------------- input triggers (@ file / $ skill / / command): prod98
+
+    /// Called right after a plain typed character was inserted. `direct` = it came from a real key press, not from an IME commit.
+    /// Opens the list for `@` (after whitespace / at the start), `$` and `/` (only at the very start of the message: Claude Code runs
+    /// `/name` only there). A `$` in the middle stays a plain character and says so on the note line. Scans once, here.
+    /// `cwd` = the session's folder, `home` = the user-level root (see `trigger::home_dir`).
+    pub fn typed_trigger(&mut self, c: char, direct: bool, cwd: &std::path::Path, home: &std::path::Path) {
+        use crate::trigger::{self as t, Kind};
+        if !direct || !matches!(c, '@' | '$' | '/') || self.hs.is_some() || self.find.is_some() || self.jump.is_some() { return; }
+        self.clamp_caret();
+        let start = self.caret.saturating_sub(c.len_utf8());
+        if self.text.get(start..self.caret) != Some(c.to_string().as_str()) { return; }
+        let before = &self.text[..start];
+        let head = before.trim().is_empty();
+        let after_space = before.chars().next_back().map(|x| x.is_whitespace()).unwrap_or(true);
+        let (kind, items, cut) = match c {
+            '@' if after_space => {
+                if !cwd.is_dir() { self.note = "作業フォルダがないので @ ファイルは出せません".into(); return; }
+                let (f, cut) = t::scan_files(cwd, t::FILE_CAP, t::FILE_MS); (Kind::File, f, cut)
+            }
+            '$' if head => (Kind::Skill, t::scan_skills(home, cwd), false),
+            '/' if head => (Kind::Command, t::scan_commands(home, cwd), false),
+            '$' if after_space => { self.note = "$ でスキルを呼べるのはメッセージの先頭だけです（ここでは文字のままです）".into(); return; }
+            _ => return,
+        };
+        self.comp = None; self.comp_open = false;
+        self.pick = Some(Pick { kind, start, items, q: String::new(), shown: Vec::new(), sel: 0, cut });
+        self.pick_sync();
+    }
+    /// Would typing `c` at the caret open a list? `@` needs the start or a space before it; `$` and `/` the head of the message.
+    pub fn trigger_pos_ok(&self, c: char) -> bool {
+        let before = self.text.get(..self.caret).unwrap_or("");
+        match c { '@' => before.chars().next_back().map(|x| x.is_whitespace()).unwrap_or(true), '$' | '/' => before.trim().is_empty(), _ => false }
+    }
+    /// prod100: Up / Down inside the box move between lines (columns counted in characters, the first column asked for is kept across
+    /// short lines). False = already on the first / last line (nothing moves; the history keys are separate: Ctrl+P / N, Alt+Up / Down).
+    pub fn line_move(&mut self, down: bool) -> bool {
+        self.clamp_caret();
+        let ls = line_start(&self.text, self.caret);
+        let col = self.goal.unwrap_or_else(|| self.text[ls..self.caret].chars().count());
+        let target = if down {
+            let le = line_end(&self.text, self.caret);
+            if le >= self.text.len() { return false; }
+            le + 1
+        } else {
+            if ls == 0 { return false; }
+            line_start(&self.text, ls - 1)
+        };
+        let end = line_end(&self.text, target);
+        let n = self.text[target..end].chars().count().min(col);
+        self.caret = target + self.text[target..end].char_indices().nth(n).map(|(i, _)| i).unwrap_or(end - target);
+        self.goal = Some(col);
+        true
+    }
+    /// Keep the open list true to the text: it closes when the trigger character is gone, the caret left the word, or another
+    /// search mode took the box; otherwise the matches follow the query.
+    pub fn pick_sync(&mut self) {
+        let Some(p) = self.pick.as_mut() else { return };
+        let ok = self.hs.is_none() && self.find.is_none() && self.jump.is_none() && self.caret > p.start
+            && self.text.get(p.start..p.start + 1).map(|ch| matches!((p.kind, ch), (crate::trigger::Kind::File, "@") | (crate::trigger::Kind::Skill, "$") | (crate::trigger::Kind::Command, "/"))).unwrap_or(false)
+            && self.text.get(p.start + 1..self.caret).map(|q| !q.contains(char::is_whitespace)).unwrap_or(false);
+        if !ok { self.pick = None; return; }
+        let q = self.text[p.start + 1..self.caret].to_string();
+        if q != p.q || p.shown.is_empty() { p.shown = crate::trigger::filter(&p.items, &q, PICK_MAX); if q != p.q { p.sel = 0; } p.q = q; p.sel = p.sel.min(p.shown.len().saturating_sub(1)); }
+    }
+    /// A list is on screen and owns Up / Down / Tab / Enter / Esc: open AND it has at least one match.
+    pub fn pick_active(&self) -> bool { self.pick.as_ref().map(|p| !p.shown.is_empty()).unwrap_or(false) }
+    pub fn pick_move(&mut self, d: i32) { if let Some(p) = self.pick.as_mut() { let n = p.shown.len() as i32; if n > 0 { p.sel = (p.sel as i32 + d).rem_euclid(n) as usize; } } }
+    pub fn pick_close(&mut self) { self.pick = None; }
+    /// Replace `<trigger><query>` with the choice: `@path ` / `/skill-name ` (a `$` becomes the `/name` Claude Code accepts) / `/command `.
+    pub fn pick_accept(&mut self) -> bool {
+        let Some(p) = self.pick.take() else { return false };
+        let Some(&i) = p.shown.get(p.sel) else { return false };
+        let it = &p.items[i];
+        let ins = match p.kind { crate::trigger::Kind::File => format!("@{} ", it.name), _ => format!("/{} ", it.name) };
+        let (a, b) = (p.start, self.caret.min(self.text.len()));
+        if a > b || !self.text.is_char_boundary(a) || !self.text.is_char_boundary(b) { return false; }
+        self.leave_nav();
+        self.replace_span(a, b, &ins); self.caret = a + ins.len();
+        self.note = format!("{} を入れました", ins.trim_end());
+        true
+    }
+
     // ---------------------------------------------------------- one entry point for every action
 
     /// Ctrl+G: stop every search state at once (history search, jump, completion, the find panel).
@@ -934,6 +1029,7 @@ impl Buffer {
         if self.hsearch_cancel() { any = true; }
         if self.jump.take().is_some() { any = true; }
         if self.comp.is_some() || self.comp_open { self.comp = None; self.comp_open = false; any = true; }
+        if self.pick.take().is_some() { any = true; }
         if self.find.is_some() { self.find = None; any = true; }
         if any { self.note.clear(); }
         any

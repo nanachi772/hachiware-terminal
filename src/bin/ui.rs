@@ -68,6 +68,7 @@ struct Model { sessions: BTreeMap<u32, Sess>, terms: BTreeMap<u32, TermUi>, cur:
     mic: Mic, // prod60: the chat box's voice input (idle / listening / converting / fetching the model)
     keypick: Option<usize>, key_rec: bool, key_top: usize, // prod95: the keybinding list (selected row, recording the next key, first row shown)
     ui_zoom: usize, // prod71: the zoom percent of the WHOLE screen (settings row 9 + Ctrl+wheel). Saved in config.json; only ZOOM_STEPS values pass, so the dot-art grain stays a fixed fraction of a logical px
+    ime_burst: usize, ime_single: bool, // prod99: chars still to come from an IME commit of 2+ characters (they never open a list) / the last commit was ONE character (a key the IME handled itself: counts as typed)
     eat_char: Option<char> } // prod97: the WM_CHAR the KEYDOWN just consumed (Tab, Enter, Backspace, Ctrl+], ...), dropped once when it arrives
 // menu_perm: the open menu is the permission menu (else model / effort)
 #[derive(Default)] struct SetUi { edit: Option<usize>, buf: String }
@@ -144,7 +145,7 @@ fn keypick_max(ph: f32) -> usize { keys::SPECS.len().saturating_sub(keypick_rows
 fn arch_wheel(a: &mut Arch, notches: f32, h: f32) { let max = a.items.len().saturating_sub(arch_rows_fit(h));
     a.top = ((a.top as i64 + (notches * 3.0).round() as i64).clamp(0, max as i64)) as usize }
 impl Model {
-    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, eat_char: None } }
+    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, ime_burst: 0, ime_single: false, eat_char: None } }
     /// prod71: the paint-time scale of the WHOLE UI. All drawing stays in LOGICAL points; only the render target's
     /// transform scales, so chat / terminal / sidebar / cat / gauges grow together and a 100% frame is bit-identical.
     fn z(&self) -> f32 { self.ui_zoom as f32 / 100.0 }
@@ -2019,10 +2020,11 @@ impl Frame<'_> {
             // prod79: the paused box says what a send will do (resume AND deliver). A half-cut sentence would hide that meaning,
             // so when the field cannot hold the whole line the shorter form carries it instead. Every other state's placeholder is
             // exactly as before; the ▶ under the ⋮ menu still resumes with no message (geometry untouched).
+            // prod99: the idle / paused lines also name the three triggers; the longest form that fits the field wins (the same width rule the typed text uses: colw - 100 keeps the mic button's right edge clear)
+            let first = |c: &[&str]| c.iter().find(|l| g.width(&g.lay(l, &g.ui, 1000.0)) <= colw - 100.0).copied().unwrap_or(c[c.len() - 1]).to_string();
             let msg = if s.state == "running" || s.pending > 0 { "返答中です（Ctrl+Enter で次の指示を順番待ちに）".to_string() }
-                else if s.resumable { let l = "ここに入力（送信で再開して届ける）"; // the same width rule the typed text uses: colw - 100 keeps the mic button's right edge clear
-                    if g.width(&g.lay(l, &g.ui, 1000.0)) <= colw - 100.0 { l.to_string() } else { "ここに入力（送ると再開）".to_string() } }
-                else { "ここに入力（Enter 改行・Ctrl+Enter 送信）".to_string() };
+                else if s.resumable { first(&["ここに入力（送信で再開して届ける　@ファイル $スキル /コマンド）", "ここに入力（送信で再開して届ける）", "ここに入力（送ると再開）"]) }
+                else { first(&["ここに入力（Enter 改行・Ctrl+Enter 送信　@ファイル $スキル /コマンド）", "ここに入力（@ファイル $スキル /コマンド）", "ここに入力（@ $ / で候補）", "ここに入力"]) };
             self.line(&msg, &g.ui, rect(ir.left + 38.0, ir.top + 12.0, ir.right - 8.0, ir.top + 38.0), th.dim);
         } else { self.text(&il, ir.left + 38.0, ir.top + 12.0, th.text); }
         // prod95: the caret sits where the text will be inserted. The box used to be append-only, so the
@@ -2095,7 +2097,7 @@ impl Frame<'_> {
             self.line(t, &g.mono_s, rect(colx + 10.0, y + 1.0, colx + colw - 10.0, y + 17.0), th.dim);
             oy = y;
         }
-        if s.ed.comp_open { if let Some(c) = s.ed.comp.as_ref() { // Alt+? without touching the line
+        if s.ed.comp_open && !s.ed.pick_active() { if let Some(c) = s.ed.comp.as_ref() { // Alt+? without touching the line
             let n = c.len().min(6); let ph = 8.0 + 18.0 * n as f32;
             let pr = rect(colx + 6.0, oy - ph - 4.0, colx + colw - 6.0, oy - 4.0);
             self.round(pr, th.panel, 8.0); self.outline(pr, th.acc, 8.0, 1.0);
@@ -2177,6 +2179,26 @@ impl Frame<'_> {
         }
         if let Some((_, l)) = &partial { self.line(if th.look == Look::Gilt { "◆ claude" } else { "claude" }, &g.mono_s, rect(colx, y, colx + 200.0, y + 14.0), th.acc); self.text(l, colx, y + 16.0, th.soft); }
         self.rt.PopAxisAlignedClip();
+        if let Some(p) = s.ed.pick.as_ref().filter(|p| !p.shown.is_empty()) { // prod98 / prod99: the @ / $ / / candidate list. Painted AFTER the chat blocks (they are drawn later in this function and used to cover it)
+            let total = p.shown.len(); let n = total.min(6);
+            let first = if p.sel < n { 0 } else { (p.sel + 1 - n).min(total - n) };
+            let ph = 12.0 + 18.0 * (n + 1) as f32;
+            let pr = rect(colx + 6.0, oy - ph - 4.0, colx + colw - 6.0, oy - 4.0);
+            self.fill(rect(colx - 2.0, pr.top - 3.0, colx + colw + 2.0, pr.bottom + 2.0), th.bg); // the chat's own text starts at colx, 6px outside the panel: wipe that sliver so nothing of the chat shows beside the list
+            self.round(pr, th.panel, 8.0); self.outline(pr, th.acc, 8.0, 1.0);
+            let namew = p.shown[first..first + n].iter().map(|&i| g.width(&g.lay(&p.items[i].name, &g.mono_s, 2000.0))).fold(0.0f32, f32::max);
+            let col = (namew + 16.0).min((pr.right - pr.left) * 0.5);
+            for k in 0..n {
+                let it = &p.items[p.shown[first + k]];
+                let (y0, sel) = (pr.top + 4.0 + 18.0 * k as f32, first + k == p.sel);
+                if sel { self.fill(rect(pr.left + 4.0, y0, pr.right - 4.0, y0 + 18.0), mix(th.panel, th.acc, 0.25)); }
+                self.line(&it.name, &g.mono_s, rect(pr.left + 10.0, y0 + 1.0, pr.left + 10.0 + col - 8.0, y0 + 17.0), if sel { th.acc } else { th.text });
+                let tag = if it.src.label().is_empty() { String::new() } else { format!("[{}] ", it.src.label()) };
+                if !(tag.is_empty() && it.desc.is_empty()) { self.line(&format!("{tag}{}", it.desc), &g.mono_s, rect(pr.left + 10.0 + col, y0 + 1.0, pr.right - 10.0, y0 + 17.0), th.dim); }
+            }
+            let cut = if p.cut { "・多いので浅い階層から一部のみ" } else { "" };
+            self.line(&format!("↑↓ 選択  Tab / Enter 決定  Esc 閉じる  （{}/{} 件{cut}）", p.sel + 1, total), &g.mono_s, rect(pr.left + 10.0, pr.bottom - 19.0, pr.right - 10.0, pr.bottom - 3.0), th.dim);
+        }
         // ---------------- prod19 #6 rail outline: one tick per user turn on the chat's right edge; hover opens the outline, Alt+Up/Down jump (chat only, never the terminal grid)
         { let mut cum = 0.0f32; let (mut starts, mut titles) = (vec![], vec![]);
           for it in &items { if let Blk::User(t) = &s.blocks[it.idx] { starts.push(cum); titles.push(t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(34).collect::<String>()); } cum += it.h; }
@@ -2411,6 +2433,8 @@ fn key_of(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> keys::Key { ke
 fn chat_key(m: &Model, key: keys::Key) -> Option<keys::Act> { keys::key_action(&m.cfg, key) }
 /// prod95: the chat box owns its keys only while it is the focused, unblocked input (the same gate Ctrl+Enter uses).
 fn chat_ready(m: &Model) -> bool { m.focus == Focus::Chat && m.set.is_none() && m.arch.is_none() && !m.picking() && !(m.board && !m.board_drawer) }
+/// prod98: the folder `@` files are listed from = the folder Claude Code itself runs in (the live child's, else the session's).
+fn trigger_cwd(s: &Sess) -> std::path::PathBuf { std::path::PathBuf::from(if s.run_cwd.is_empty() { &s.cwd } else { &s.run_cwd }) }
 /// prod96: path completion is against the process's current directory (the definition says so, not the session's cwd).
 fn chat_cwd() -> std::path::PathBuf { std::env::current_dir().unwrap_or_default() }
 
@@ -2441,6 +2465,7 @@ fn chat_apply(m: &mut Model, act: keys::Act) -> Option<String> {
     let Some(sid) = m.cur else { return None };
     let Some(s) = m.sessions.get_mut(&sid) else { return None };
     let killed = s.ed.apply_act(act, &chat_cwd());
+    s.ed.pick_sync(); // prod98: a caret move / kill / history recall may have left the trigger word
     m.dirty = true;
     killed.filter(|t| !t.is_empty())
 }
@@ -2460,7 +2485,12 @@ fn chat_char(m: &mut Model, c: char) -> bool {
     }
     if m.focus != Focus::Chat { return false; }
     let Some(sid) = m.cur else { return false };
+    let (burst, single) = (m.ime_burst > 0, m.ime_single);
+    m.ime_burst = m.ime_burst.saturating_sub(1); m.ime_single = false;
+    // prod99: an IME that handles a lone key itself (this machine: MS-IME with NoDirectInputMode=1) hands back "/" or "$", or the full-width "／" "＄" "＠" - one character: that IS the typed trigger
+    let direct = !burst;
     let Some(s) = m.sessions.get_mut(&sid) else { return false };
+    let c = if single { let a = match c { '／' => '/', '＄' => '$', '＠' => '@', o => o }; if a != c && !s.ed.trigger_pos_ok(a) { c } else { a } } else { c }; // a full-width character becomes the ASCII trigger only where that trigger could open
     if s.ed.hs.is_some() {
         match c { '\r' => s.ed.hsearch_accept(), '\u{8}' => s.ed.hsearch_backspace(), '\u{1b}' => { s.ed.cancel_all(); }
             c if c >= ' ' => s.ed.hsearch_char(c), _ => {} }
@@ -2479,8 +2509,17 @@ fn chat_char(m: &mut Model, c: char) -> bool {
     }
     if c == '\r' { s.ed.push_char('\n'); }
     else if c == '\u{8}' { s.ed.backspace(); }
-    else if (c >= ' ' && c != '\u{7f}' && c != '\u{1b}') || c == '\t' { s.ed.push_char(c); }
+    else if (c >= ' ' && c != '\u{7f}' && c != '\u{1b}') || c == '\t' {
+        let pos_ok = matches!(c, '@' | '$' | '/') && s.ed.trigger_pos_ok(c);
+        s.ed.push_char(c);
+        // prod98: @ / $ / / open a candidate list - only from a real key press (`direct`), never from an IME commit
+        if matches!(c, '@' | '$' | '/') {
+            s.ed.typed_trigger(c, direct, &trigger_cwd(s), &hachiware::trigger::home_dir());
+            if !direct && pos_ok { s.ed.note = "IME が確定した文字なので候補は出しません（半角で直接打つと出ます）".into(); }
+        }
+    }
     else { return false; }
+    s.ed.pick_sync();
     m.dirty = true; true
 }
 
@@ -2531,6 +2570,23 @@ fn jump_key(m: &mut Model, vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) 
     if cancel { s.ed.cancel_all(); } // prod97 (R4): all search states at once
     m.dirty = true; true
 }
+/// prod98: the keys of an open trigger list. Only while it has a match: Up / Down move, Tab / Enter choose, Esc / the cancel key close.
+/// Ctrl+Enter is NOT taken (it still sends); every other key (typing, Backspace, caret keys) edits the text and the list follows it.
+fn pick_key(m: &mut Model, vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> bool {
+    if !chat_ready(m) { return false; }
+    let Some(sid) = m.cur else { return false };
+    if !m.sessions.get(&sid).map(|s| s.ed.pick_active()).unwrap_or(false) { return false; }
+    if ctrl && vk == VK_RETURN { return false; }
+    let cancel = is_cancel_key(m, vk, ctrl, alt, shift);
+    let plain = !ctrl && !alt && !shift;
+    let Some(s) = m.sessions.get_mut(&sid) else { return false };
+    if cancel { s.ed.pick_close(); }
+    else if plain && vk == VK_UP { s.ed.pick_move(-1); }
+    else if plain && vk == VK_DOWN { s.ed.pick_move(1); }
+    else if plain && (vk == VK_TAB || vk == VK_RETURN) { s.ed.pick_accept(); }
+    else { return false; }
+    m.dirty = true; true
+}
 /// prod97: whether the WM_CHAR followed by a handled KEYDOWN must be dropped. True only when the KEYDOWN
 /// already did that key's work (Tab / Enter / Backspace / Esc and every Ctrl shortcut); never for a plain
 /// printable key, whose WM_CHAR is the input itself (jump target, history query, find text).
@@ -2548,14 +2604,34 @@ fn eat_for(key: keys::Key) -> Option<char> {
 fn chat_key_down(m: &mut Model, key: keys::Key) -> Option<Option<String>> {
     let vk = VIRTUAL_KEY(key.vk);
     m.eat_char = None; // a new press invalidates the previous expectation
+    if vk.0 != 0xE5 { m.ime_burst = 0; m.ime_single = false; } // prod99: a real key ends whatever the IME was committing
     if find_key(m, vk, key.ctrl, key.alt, key.shift) { m.eat_char = eat_for(key); return Some(None); }
     if hsearch_key(m, vk, key.ctrl, key.alt, key.shift) { m.eat_char = eat_for(key); return Some(None); }
     if jump_key(m, vk, key.ctrl, key.alt, key.shift) { m.eat_char = eat_for(key); return Some(None); }
+    if pick_key(m, vk, key.ctrl, key.alt, key.shift) { m.eat_char = eat_for(key); return Some(None); }
     if !chat_ready(m) { return None; }
-    let act = chat_key(m, key)?;
+    let Some(act) = chat_key(m, key) else { return arrow_key(m, key) };
     let killed = chat_apply(m, act);
     m.eat_char = key_char(vk, key.ctrl, key.alt, key.shift); // an action consumed the key: its char must not type
     Some(killed)
+}
+/// prod100 / prod101: the plain arrow keys move the caret; Home / End / Delete do what Ctrl+A / Ctrl+E / Ctrl+D do (nothing in the 44 bindings claimed them). Left / Right = one character, Up / Down = one
+/// line. They are tried only AFTER the binding lookup, so a user's own assignment of an arrow still wins; an open candidate list took
+/// Up / Down earlier (pick_key) and Left / Right edit through here, the list following. Shift / Ctrl / Alt arrows are not taken.
+fn arrow_key(m: &mut Model, key: keys::Key) -> Option<Option<String>> {
+    if key.ctrl || key.alt || key.shift { return None; }
+    let vk = VIRTUAL_KEY(key.vk);
+    let (left, right, up, down) = (vk == VK_LEFT, vk == VK_RIGHT, vk == VK_UP, vk == VK_DOWN);
+    let op = if vk == VK_HOME { Some(keys::ChatOp::LineStart) } else if vk == VK_END { Some(keys::ChatOp::LineEnd) } else if vk == VK_DELETE { Some(keys::ChatOp::DeleteChar) } else { None }; // prod101: Home / End / Delete = Ctrl+A / Ctrl+E / Ctrl+D
+    if !(left || right || up || down) && op.is_none() { return None; }
+    let sid = m.cur?;
+    let s = m.sessions.get_mut(&sid)?;
+    if let Some(op) = op { s.ed.apply_act(keys::Act::Edit(op), &chat_cwd()); }
+    else if left { s.ed.apply_act(keys::Act::Edit(keys::ChatOp::CharBack), &chat_cwd()); }
+    else if right { s.ed.apply_act(keys::Act::Edit(keys::ChatOp::CharForward), &chat_cwd()); }
+    else { s.ed.line_move(down); }
+    s.ed.pick_sync(); m.dirty = true;
+    Some(None)
 }
 /// prod97: the offscreen driver's / tests' one key press = the KEYDOWN stage above *plus* the WM_CHAR the
 /// window would receive next. Running both stages is what makes R1–R3 visible offscreen.
@@ -2580,7 +2656,8 @@ fn dump_state(m: &Model, step: &str) {
     let find = e.find.as_ref().map(|f| format!("open:{}:{}:{}:{}", f.field, f.q, f.r, f.matches.len())).unwrap_or_else(|| "-".into());
     let comp = format!("{}:{}", e.comp.as_ref().map(|c| c.len()).unwrap_or(0), if e.comp_open { 1 } else { 0 });
     let jump = e.jump.map(|j| if j == keys::Jump::Back { "back" } else { "fwd" }).unwrap_or("-");
-    println!("state step={step} text={} caret={} cbytes={} hp={}/{} hs={hs} find={find} comp={comp} jump={jump} status={}",
+    let pick = e.pick.as_ref().map(|p| format!("{:?}:{}:{}:{}:{}", p.kind, p.q, p.shown.len(), p.sel, p.shown.get(p.sel).map(|&i| p.items[i].name.as_str()).unwrap_or("-"))).unwrap_or_else(|| "-".into());
+    println!("state step={step} text={} caret={} cbytes={} hp={}/{} hs={hs} find={find} comp={comp} jump={jump} pick={pick} status={}",
         e.text.replace('\n', "\\n"), e.caret_utf16(), e.caret, e.hp, e.hist.len(), e.status().unwrap_or_default().replace('\n', " "));
 }
 /// prod95: Ctrl+C / Ctrl+X have no selection to work on, so they act on the whole box (X is one undo step).
@@ -2823,7 +2900,7 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
             Ok(d) => { if std::env::var_os("HACHIWARE_NO_OPEN").is_some() { println!("opened-workdir {}", d.display()); } else { let _ = std::process::Command::new("explorer").arg(&d).creation_flags(0x0800_0000).spawn(); } }
             Err(e) => { app.m.notice = e; app.m.dirty = true; } } // quiet notice in the sidebar foot (same place as other failures)
         Act::OpenLogs => { let d = proto::data_dir().join("logs"); let _ = std::fs::create_dir_all(&d); let _ = std::process::Command::new("explorer").arg(&d).creation_flags(0x0800_0000).spawn(); } // prod43: the transcript folder (created first if it is not there yet)
-        Act::FocusTerm(t) => { app.m.focus = Focus::Term(t); if let Some(s) = app.m.cur.and_then(|c| app.m.sessions.get_mut(&c)) { s.ed.hs = None; s.ed.jump = None; s.ed.comp = None; s.ed.comp_open = false; s.ed.find = None; s.ed.note.clear(); } }, // prod96: overlays belong to the chat box; leave no hidden search behind
+        Act::FocusTerm(t) => { app.m.focus = Focus::Term(t); if let Some(s) = app.m.cur.and_then(|c| app.m.sessions.get_mut(&c)) { s.ed.hs = None; s.ed.jump = None; s.ed.comp = None; s.ed.comp_open = false; s.ed.pick = None; s.ed.find = None; s.ed.note.clear(); } }, // prod96: overlays belong to the chat box; leave no hidden search behind
         // x on a terminal pane: the pane goes away at once (the host drops it too, see term_close), and the
         // request itself runs on the background worker so no reply can stall the window.
         Act::CloseTerm(t) => { drop_pane(&mut app.m, t); app.sent_sizes.remove(&t); req_bg(json!({"cmd":"term_close","tid":t})); }
@@ -3137,6 +3214,13 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // Put the candidate/composition window at the input caret. (Unverified: needs an interactive session.)
             let imc = ImmGetContext(h);
             if !imc.is_invalid() {
+                if msg == WM_IME_COMPOSITION && (lp.0 as u32 & 0x0800) != 0 { // GCS_RESULTSTR: how many characters the IME is about to deliver as WM_CHAR (prod99)
+                    let bytes = ImmGetCompositionStringW(imc, GCS_RESULTSTR, None, 0);
+                    let mut buf = vec![0u16; (bytes.max(0) as usize) / 2];
+                    if !buf.is_empty() { ImmGetCompositionStringW(imc, GCS_RESULTSTR, Some(buf.as_mut_ptr() as *mut c_void), bytes as u32); }
+                    let n = String::from_utf16_lossy(&buf).chars().count();
+                    app.m.ime_burst = if n > 1 { n } else { 0 }; app.m.ime_single = n == 1;
+                }
                 let (sx, sy) = app.ime; // prod71: the caret is LOGICAL (the frame draws scaled); Windows places its windows in PHYSICAL px
                 let z = app.m.z(); let (x, y) = ((sx as f32 * z).round() as i32, (sy as f32 * z).round() as i32); // ×1.0 at 100% keeps the same integers as before
                 let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x, y }, rcArea: RECT::default() };
@@ -3407,7 +3491,8 @@ unsafe fn png_mode(args: &[String]) {
         let trace = args.iter().any(|a| a == "--trace-keys");
         let trace_state = args.iter().any(|a| a == "--trace-state");
         for seg in seq.split(';') { let seg = seg.trim(); if seg.is_empty() { continue; }
-            if let Some(t) = seg.strip_prefix("type:") { for c in t.replace("\\n", "\n").chars() { chat_char(&mut m, c); } }
+            if let Some(t) = seg.strip_prefix("type:") { m.ime_burst = 0; m.ime_single = false; for c in t.replace("\\n", "\n").chars() { chat_char(&mut m, c); } }
+            else if let Some(t) = seg.strip_prefix("ime:") { let n = t.chars().count(); m.ime_burst = if n > 1 { n } else { 0 }; m.ime_single = n == 1; for c in t.chars() { chat_char(&mut m, c); } } // prod98: the characters of an IME commit (no real key before them)
             else if let Some(t) = seg.strip_prefix("char:") { if let Some(c) = t.replace("\\r", "\r").replace("\\n", "\n").replace("\\t", "\t").chars().next() { chat_char(&mut m, c); } }
             else if let Some(t) = seg.strip_prefix("set:") { if let Some(s) = m.cur.and_then(|c| m.sessions.get_mut(&c)) { s.ed.set_text(t.replace("\\n", "\n")); } }
             else if let Some(t) = seg.strip_prefix("at:") { if let Some(s) = m.cur.and_then(|c| m.sessions.get_mut(&c)) { s.ed.caret = t.parse().unwrap_or(s.ed.text.len()).min(s.ed.text.len()); s.ed.clamp_caret(); } }
@@ -3416,7 +3501,7 @@ unsafe fn png_mode(args: &[String]) {
                 if let Some(s) = m.cur.and_then(|c| m.sessions.get_mut(&c)) {
                     if seg == "Ctrl+V" { if let Some(t) = unsafe { clipboard_text(HWND(null_mut())) } { s.ed.insert_str(&t.replace("\r\n", "\n")); } }
                     else { let t = if seg == "Ctrl+X" { s.ed.cut_all() } else { (!s.ed.is_empty()).then(|| s.ed.text.clone()) }; if let Some(t) = t.filter(|t| !t.is_empty()) { set_clipboard(HWND(null_mut()), &t); } } } }
-            else if let Some(k) = keys::Key::parse(seg) {
+            else if let Some(k) = keys::Key::parse(seg.strip_prefix("key:").unwrap_or(seg)) { // key:Enter = the real Enter KEYDOWN (a bare `Enter` stays the old newline character)
                 // prod97: the window's own two stages — KEYDOWN (panels, then the config lookup) and the
                 // WM_CHAR that follows it — so a key it consumed cannot leave its character behind.
                 match chat_key_press(&mut m, k) {
@@ -4317,5 +4402,211 @@ mod prod97_tests { // R1-R6 / R11: every press runs the window's two stages (KEY
         m.sessions.get_mut(&1).unwrap().ed.find_open();
         press(&mut m, "Ctrl+G");
         assert!(m.sessions[&1].ed.find.is_some());
+    }
+}
+
+#[cfg(test)]
+mod prod98_tests { // @ file / $ skill / / command lists: scan, filter, insert, hidden /clear /model, IME guard. Keys go KEYDOWN -> WM_CHAR like the window.
+    use super::*;
+    fn put(p: &std::path::Path, body: &str) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, body).unwrap(); }
+    /// A user home and a project folder under temp; HACHIWARE_TRIGGER_HOME always gets the same value, so parallel tests cannot disagree.
+    fn fixture() -> std::path::PathBuf {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        let root = std::env::temp_dir().join(format!("hachiware-p98-ui-{}", std::process::id()));
+        let (h, p) = (root.join("home"), root.join("proj"));
+        ONCE.call_once(|| {
+        put(&h.join(".claude/skills/review/SKILL.md"), "---\nname: review\ndescription: user level review\n---\n");
+        put(&h.join(".claude/skills/yomiyasu/SKILL.md"), "---\nname: yomiyasu\ndescription: >\n  polish japanese\n  text\n---\n");
+        put(&p.join(".claude/skills/review/SKILL.md"), "---\nname: review\ndescription: PROJECT copy\n---\n");
+        put(&p.join(".claude/skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: ship\n---\n");
+        put(&p.join(".claude/commands/ops/restart.md"), "---\ndescription: restart it\n---\n");
+        put(&p.join("src/main.rs"), ""); put(&p.join("src/lib.rs"), ""); put(&p.join("README.md"), ""); put(&p.join("node_modules/x.js"), "");
+        });
+        std::env::set_var("HACHIWARE_TRIGGER_HOME", &h);
+        p
+    }
+    fn pm() -> Model { let p = fixture(); let mut m = Model::new(); let mut s = Sess::default(); s.id = 1; s.cwd = p.to_string_lossy().to_string(); m.sessions.insert(1, s); m.cur = Some(1); m }
+    fn kb(s: &str) -> keys::Key { keys::Key::parse(s).unwrap() }
+    fn press(m: &mut Model, s: &str) -> bool { chat_key_press(m, kb(s)).is_some() }
+    /// a plain character from a REAL key: the KEYDOWN stage (unbound key, clears the IME flag), then its WM_CHAR
+    fn typ(m: &mut Model, t: &str) { for c in t.chars() { chat_key_down(m, keys::Key::new(false, false, false, 0xFF)); chat_char(m, c); } }
+    fn ed(m: &Model) -> &keys::Buffer { &m.sessions[&1].ed }
+    fn names(m: &Model) -> Vec<String> { ed(m).pick.as_ref().map(|p| p.shown.iter().map(|&i| p.items[i].name.clone()).collect()).unwrap_or_default() }
+
+    #[test] fn at_lists_files_filters_and_inserts_the_relative_path() {
+        let mut m = pm();
+        typ(&mut m, "see @");
+        assert_eq!(&names(&m)[..3], &["README.md", "src/lib.rs", "src/main.rs"], "files under the session folder, shallow first");
+        assert!(!names(&m).iter().any(|n| n.contains("node_modules")), "node_modules skipped");
+        typ(&mut m, "mai");
+        assert_eq!(names(&m), vec!["src/main.rs"], "typing filters the cached list");
+        assert!(press(&mut m, "Tab"));
+        assert_eq!(ed(&m).text, "see @src/main.rs ", "Tab chooses; the trigger word becomes @relative/path");
+        assert!(ed(&m).pick.is_none() && !ed(&m).text.contains('\t'), "the list closed and the Tab character did not type");
+        let mut m = pm(); typ(&mut m, "mail a@");
+        assert!(ed(&m).pick.is_none(), "@ inside a word (an e-mail) does not open the list");
+        typ(&mut m, " @"); assert!(ed(&m).pick.is_some());
+    }
+    #[test] fn dollar_at_the_head_lists_skills_once_per_name_and_inserts_slash_name() {
+        let mut m = pm(); typ(&mut m, "$");
+        let p = ed(&m).pick.as_ref().unwrap();
+        let rows: Vec<(String, &str, String)> = p.shown.iter().map(|&i| (p.items[i].name.clone(), p.items[i].src.label(), p.items[i].desc.clone())).collect();
+        assert_eq!(rows, vec![("deploy".into(), "プロジェクト", "ship".into()), ("review".into(), "ユーザー", "user level review".into()), ("yomiyasu".into(), "ユーザー", "polish japanese text".into())],
+            "both levels scanned; the same name appears once (the user-level one); block-scalar description joined");
+        typ(&mut m, "rev"); assert!(press(&mut m, "Enter"));
+        assert_eq!(ed(&m).text, "/review ", "a chosen $skill is what Claude Code accepts: /name at the head");
+        assert!(!slash(&mut m, 1), "the plain /name text is not swallowed by the local /t handler");
+        // in the middle: a literal $, said out loud, no list
+        let mut m = pm(); typ(&mut m, "run $");
+        assert!(ed(&m).pick.is_none() && ed(&m).note.contains("先頭"), "mid-text $ stays a character and the note says skills only work at the head: {}", ed(&m).note);
+        let mut m = pm(); typ(&mut m, "cost US$"); assert!(ed(&m).pick.is_none() && ed(&m).note.is_empty(), "$ glued to a word is just money");
+        let mut m = pm(); typ(&mut m, "  $"); assert!(ed(&m).pick.is_some(), "leading spaces still count as the head (send trims them)");
+    }
+    #[test] fn slash_lists_custom_and_four_builtins_but_never_clear_or_model() {
+        let mut m = pm(); typ(&mut m, "/");
+        assert_eq!(names(&m), vec!["ops:restart", "compact", "context", "cost", "usage"], "custom (subfolder = ops: namespace) first, then the 4 verified built-ins");
+        typ(&mut m, "co"); assert_eq!(names(&m), vec!["cost", "compact", "context"], "shorter names first among equal matches");
+        assert!(press(&mut m, "Down")); assert!(press(&mut m, "Tab"));
+        assert_eq!(ed(&m).text, "/compact ");
+        // typed by hand, /clear and /model pass straight through: no list entry, nothing swallows them
+        let mut m = pm(); typ(&mut m, "/clear");
+        assert!(!ed(&m).pick_active() && names(&m).is_empty(), "no candidate for /clear");
+        assert_eq!(ed(&m).text, "/clear"); assert!(!slash(&mut m, 1), "send path leaves /clear alone");
+        let mut m = pm(); typ(&mut m, "/model"); assert!(names(&m).is_empty()); assert_eq!(ed(&m).text, "/model"); assert!(!slash(&mut m, 1));
+        let mut m = pm(); typ(&mut m, "hi /"); assert!(ed(&m).pick.is_none(), "/ only triggers at the head of the message");
+    }
+    #[test] fn list_keys_move_close_and_leave_ctrl_enter_to_send() {
+        let mut m = pm(); typ(&mut m, "/co");
+        assert!(press(&mut m, "Down")); assert_eq!(ed(&m).pick.as_ref().unwrap().sel, 1);
+        assert!(press(&mut m, "Up")); assert!(press(&mut m, "Up")); assert_eq!(ed(&m).pick.as_ref().unwrap().sel, 2, "wraps around");
+        assert!(!pick_key(&mut m, VK_RETURN, true, false, false), "Ctrl+Enter is not taken: it still sends");
+        assert!(press(&mut m, "Escape")); assert!(ed(&m).pick.is_none() && ed(&m).text == "/co", "Esc closes the list and keeps the text");
+        typ(&mut m, "x"); assert!(ed(&m).pick.is_none(), "closed means closed: typing on does not reopen it");
+        // Backspace over the query keeps the list; over the trigger closes it
+        let mut m = pm(); typ(&mut m, "/co"); press(&mut m, "Backspace");
+        assert!(ed(&m).pick.is_some()); press(&mut m, "Backspace"); press(&mut m, "Backspace"); assert!(ed(&m).pick.is_none() && ed(&m).text.is_empty());
+        // an open list with no match takes no keys: Enter is a newline again
+        let mut m = pm(); typ(&mut m, "/zzz"); assert!(!pick_key(&mut m, VK_RETURN, false, false, false));
+        // Tab with no list open is still the existing completion key
+        let m = pm(); assert_eq!(chat_key(&m, kb("Tab")), Some(keys::Act::Complete));
+        // a send clears the box and the list with it
+        let mut m = pm(); typ(&mut m, "/co"); m.sessions.get_mut(&1).unwrap().ed.clear(); assert!(ed(&m).pick.is_none());
+    }
+    #[test] fn home_end_delete_work_like_ctrl_a_e_d() {
+        let mut m = pm(); m.sessions.get_mut(&1).unwrap().ed.set_text("あいう\nえお\nか".into());
+        m.sessions.get_mut(&1).unwrap().ed.caret = "あいう\nえ".len();
+        assert!(press(&mut m, "Home")); assert_eq!(ed(&m).caret, "あいう\n".len(), "this line's start");
+        assert!(press(&mut m, "End")); assert_eq!(ed(&m).caret, "あいう\nえお".len(), "this line's end");
+        assert!(press(&mut m, "Delete")); assert_eq!(ed(&m).text, "あいう\nえおか", "Delete at a line end joins the next line");
+        assert!(press(&mut m, "Home")); assert!(press(&mut m, "Delete")); assert_eq!(ed(&m).text, "あいう\nおか", "one whole character (Japanese)");
+        assert!(press(&mut m, "End")); assert!(press(&mut m, "Delete")); assert_eq!(ed(&m).text, "あいう\nおか", "at the very end nothing happens");
+        // a user's own assignment wins
+        let mut m = pm(); m.cfg = serde_json::json!({"keybinds": {"chat.line-end": "Home"}}); typ(&mut m, "abc");
+        assert!(press(&mut m, "Home")); assert_eq!(ed(&m).caret, 3, "Home reassigned to line-end");
+        // modifiers are not taken
+        let mut m = pm(); typ(&mut m, "abc");
+        for k in ["Shift+Home", "Shift+End", "Shift+Delete", "Alt+Delete"] { assert!(chat_key_down(&mut m, kb(k)).is_none(), "{k}"); }
+        // candidate list open: Delete edits (list follows), Home moves
+        let mut m = pm(); typ(&mut m, "/co"); press(&mut m, "Left"); assert!(press(&mut m, "Delete"));
+        assert_eq!(ed(&m).text, "/c"); assert_eq!(ed(&m).pick.as_ref().unwrap().q, "c", "the list follows the edit");
+        assert!(press(&mut m, "Home")); assert!(ed(&m).pick.is_none(), "caret left the word: closed");
+    }
+    #[test] fn arrow_keys_move_the_caret_in_the_chat_box() {
+        let mut m = pm(); typ(&mut m, "abc");
+        assert!(press(&mut m, "Left")); assert_eq!(ed(&m).caret, 2);
+        assert!(press(&mut m, "Left")); assert!(press(&mut m, "Left")); assert!(press(&mut m, "Left")); assert_eq!(ed(&m).caret, 0, "stops at the start");
+        assert!(press(&mut m, "Right")); assert_eq!(ed(&m).caret, 1);
+        typ(&mut m, "X"); assert_eq!(ed(&m).text, "aXbc", "typing lands at the moved caret");
+        // lines: the column is kept across a short line, characters (not bytes) are counted
+        let mut m = pm(); m.sessions.get_mut(&1).unwrap().ed.set_text("あいう
+え
+おかきく".into());
+        let e = |m: &mut Model, c: usize| { m.sessions.get_mut(&1).unwrap().ed.caret = c; };
+        e(&mut m, "あいう
+え
+おか".len()); assert!(press(&mut m, "Up")); assert_eq!(ed(&m).caret, "あいう
+え".len(), "short line: the end of it");
+        assert!(press(&mut m, "Up")); assert_eq!(ed(&m).caret, "あい".len(), "back to the wanted column 2");
+        assert!(press(&mut m, "Up")); assert_eq!(ed(&m).caret, "あい".len(), "first line: nothing moves");
+        assert!(press(&mut m, "Down")); assert!(press(&mut m, "Down")); assert_eq!(ed(&m).caret, "あいう
+え
+おか".len());
+        assert!(press(&mut m, "Down")); assert_eq!(ed(&m).caret, "あいう
+え
+おか".len(), "last line: nothing moves");
+        // history stays on its own keys: an arrow never recalls a line
+        let mut m = pm(); m.sessions.get_mut(&1).unwrap().ed.set_history(vec!["old".into()]); typ(&mut m, "new");
+        press(&mut m, "Up"); press(&mut m, "Left"); assert_eq!(ed(&m).text, "new");
+        assert!(press(&mut m, "Ctrl+P")); assert_eq!(ed(&m).text, "old", "Ctrl+P is still the history");
+        // a user's own assignment of an arrow wins over the default caret move
+        let mut m = pm(); m.cfg = serde_json::json!({"keybinds": {"chat.line-start": "Left"}}); typ(&mut m, "abc");
+        assert!(press(&mut m, "Left")); assert_eq!(ed(&m).caret, 0, "Left reassigned to line-start");
+        // modifier arrows are not taken here
+        let mut m = pm(); typ(&mut m, "abc"); assert!(chat_key_down(&mut m, kb("Shift+Left")).is_none());
+        // candidate list: Up / Down choose, Left / Right edit and the list follows
+        let mut m = pm(); typ(&mut m, "/co");
+        assert!(press(&mut m, "Down")); assert_eq!(ed(&m).pick.as_ref().unwrap().sel, 1); assert_eq!(ed(&m).caret, 3, "Down chose, the caret stayed");
+        assert!(press(&mut m, "Left")); assert_eq!(ed(&m).caret, 2); assert_eq!(ed(&m).pick.as_ref().unwrap().q, "c", "the list follows the caret");
+        assert!(press(&mut m, "Left")); assert!(press(&mut m, "Left")); assert!(ed(&m).pick.is_none(), "caret left the word: closed");
+    }
+    #[test] fn paste_or_voice_while_the_list_is_open_never_gets_overwritten() {
+        let mut m = pm(); typ(&mut m, "@"); m.sessions.get_mut(&1).unwrap().ed.insert_str("src/ma");
+        assert_eq!(ed(&m).pick.as_ref().unwrap().q, "src/ma", "the query follows pasted text");
+        assert!(press(&mut m, "Tab")); assert_eq!(ed(&m).text, "@src/main.rs ");
+        let mut m = pm(); typ(&mut m, "/co"); m.sessions.get_mut(&1).unwrap().ed.insert_str(" hi");
+        assert!(ed(&m).pick.is_none() && !pick_key(&mut m, VK_RETURN, false, false, false), "pasted whitespace ends the word: the list closes and Enter is a newline again");
+        assert_eq!(ed(&m).text, "/co hi");
+    }
+    #[test] fn real_key_codes_for_at_dollar_slash_reach_the_trigger() {
+        // KEYDOWN with the real virtual-key (and Shift where the layout needs it), then the WM_CHAR with the matching character
+        for (vk, shift, ch) in [(0xC0u16, false, '@'), (0x32, true, '@'), (0x34, true, '$'), (0xBF, false, '/')] {
+            let mut m = pm();
+            if ch == '@' { typ(&mut m, "x "); }
+            assert!(chat_key_down(&mut m, keys::Key::new(false, false, shift, vk)).is_none(), "the key for {ch} is not a bound chat action");
+            chat_char(&mut m, ch);
+            assert!(ed(&m).pick.is_some(), "vk {vk:#x} shift={shift} -> {ch} opens a list");
+        }
+    }
+    #[test] fn no_trigger_from_a_multi_character_ime_commit_but_a_lone_key_the_ime_handled_counts() {
+        // an IME commit of 2+ characters (the window sets the count from GCS_RESULTSTR): none of its characters opens a list
+        let mut m = pm(); m.ime_burst = 6;
+        for c in "メール@/$".chars() { chat_char(&mut m, c); }
+        assert!(ed(&m).pick.is_none() && ed(&m).text == "メール@/$", "an IME commit containing @ / $ never opens a list");
+        let mut m = pm(); m.ime_burst = 3;
+        for c in "$ab".chars() { chat_char(&mut m, c); }
+        assert!(ed(&m).pick.is_none(), "a multi-character commit starting with $ at the head does not open a list either");
+        let mut m = pm(); m.ime_burst = 2; for c in " /".chars() { chat_char(&mut m, c); }
+        assert!(ed(&m).pick.is_none() && ed(&m).note.contains("IME"), "a commit that ends on a head / says why no list opened instead of staying silent: {}", ed(&m).note);
+        assert_eq!(m.ime_burst, 0, "the burst is used up, the next typed character is direct again");
+        // prod99: VK_PROCESSKEY alone never blocks (an IME with NoDirectInputMode sends EVERY key as 0xE5, then hands back the character)
+        let mut m = pm(); chat_key_press(&mut m, keys::Key::new(false, false, false, 0xE5)); chat_char(&mut m, '/');
+        assert!(ed(&m).pick.is_some(), "0xE5 then a lone '/' = the user typed /");
+        // a one-character commit by the IME: ASCII or its full-width form is the typed trigger (the text gets the ASCII one)
+        for (given, want) in [('/', "/"), ('／', "/"), ('＄', "$"), ('＠', "@")] {
+            let mut m = pm(); m.ime_single = true; chat_char(&mut m, given);
+            assert!(ed(&m).pick.is_some() && ed(&m).text == want, "IME single commit {given} -> {want}");
+        }
+        // where no list could open, the IME's character stays as it gave it and nothing is said
+        let mut m = pm(); typ(&mut m, "ab"); m.ime_single = true; chat_char(&mut m, '＠');
+        assert!(ed(&m).text == "ab＠" && ed(&m).pick.is_none() && ed(&m).note.is_empty(), "mid-word full-width ＠ is left alone: {:?}", ed(&m).text);
+        let mut m = pm(); typ(&mut m, "ab"); m.ime_burst = 2; chat_char(&mut m, '/'); assert!(ed(&m).note.is_empty(), "no IME note where / could never open");
+        // a real key hands the keyboard back
+        let mut m = pm(); m.ime_burst = 3; typ(&mut m, "@"); assert!(ed(&m).pick.is_some(), "a real @ after the IME is done opens it again");
+        // full-width characters typed WITHOUT the IME saying so are plain text
+        let mut m = pm(); typ(&mut m, "＠"); typ(&mut m, "／"); assert!(ed(&m).pick.is_none());
+        // paste / voice insert never triggers
+        let mut m = pm(); m.sessions.get_mut(&1).unwrap().ed.insert_str("@"); assert!(ed(&m).pick.is_none());
+    }
+    #[test] fn big_folders_are_cut_off_quickly_and_one_scan_serves_many_keystrokes() {
+        let p = std::env::temp_dir().join(format!("hachiware-p98-big-{}", std::process::id()));
+        for i in 0..300 { put(&p.join(format!("d{}/f{}.txt", i % 10, i)), ""); }
+        let mut m = pm(); m.sessions.get_mut(&1).unwrap().cwd = p.to_string_lossy().to_string();
+        let t = std::time::Instant::now(); typ(&mut m, "@"); assert!(t.elapsed().as_millis() < 1000);
+        let n0 = ed(&m).pick.as_ref().unwrap().items.len(); assert_eq!(n0, 300);
+        typ(&mut m, "f29"); assert_eq!(ed(&m).pick.as_ref().unwrap().items.len(), n0, "keystrokes filter the cached items; no rescan");
+        assert_eq!(names(&m).len(), 11, "f29, f290..f299");
+        let (_, cut) = hachiware::trigger::scan_files(&p, 50, 1000); assert!(cut);
+        // a missing folder: a clear note instead of a list
+        let mut m = pm(); m.sessions.get_mut(&1).unwrap().cwd = "C:/definitely/not/here".into(); typ(&mut m, "@"); assert!(ed(&m).pick.is_none() && ed(&m).note.contains("作業フォルダ"));
     }
 }
