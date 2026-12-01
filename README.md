@@ -35,7 +35,13 @@ Claude Code などの CLI エージェントを Windows で運用するための
 
 ## インストール
 
-インストーラはありません。配布フォルダをそのまま好きな場所に置いて使います。
+配布は GitHub の Releases で行います。
+
+1. [Releases](https://github.com/nanachi772/hachiware-terminal/releases) から最新版を開きます（v1.0.0 は [v1.0.0 のリリースページ](https://github.com/nanachi772/hachiware-terminal/releases/tag/v1.0.0) です）
+2. Assets にある `hachiware-v1.0.0.zip` をダウンロードして展開します
+3. 展開してできた `hachiware` フォルダを、好きな場所に置きます
+
+インストーラーはありません。配布フォルダをそのまま好きな場所に置いて使います。
 手順は [dist-src/INSTALL.md](dist-src/INSTALL.md) を参照してください。
 
 ## ビルド
@@ -46,14 +52,14 @@ Rust で書かれています。
 cargo build --release
 ```
 
-配布フォルダ（exe 3本＋DLL＋インストール手順＋ライセンス）の作成は `scripts/package.sh` で行います。
+配布フォルダ（exe 3本＋DLL＋インストール手順＋ライセンス）は `scripts/package.sh` で作成します。
 
 ## セキュリティとプライバシー
 
 - テレメトリーはありません。HACHIWARE 自身が利用状況を外部へ送ることはありません。
 - 使用量の％取得のためだけに、公式 API（`api.anthropic.com`）へ Claude Code の OAuth トークンで問い合わせます。トークンをログ・画面・記録に出すことはありません。
 - タイトルと要約の生成では、会話の抜粋（マスク処理済み）を `claude` コマンドに渡します。
-- 画面・ホスト間の通信は、利用者の SID を含む名前付きパイプを使い、同じ Windows ユーザーのプロセスに限られます。ただし、同じユーザーで動く悪意あるプログラムまでを防ぐ設計ではありません。
+- 画面・ホスト間の通信は利用者の SID を含む名前付きパイプを使い、同じ Windows ユーザーのプロセスに限られます。ただし、同じユーザーで動く悪意あるプログラムまでを防ぐ設計ではありません。
 
 ## ライセンス
 
