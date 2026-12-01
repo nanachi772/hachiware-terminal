@@ -1,0 +1,12 @@
+prefix=${pcfiledir}/../..
+includedir=${prefix}/include
+libdir=${prefix}/lib
+
+Name: ghostty-vt-static
+URL: https://github.com/ghostty-org/ghostty
+Description: Ghostty VT library (static)
+Version: 1.0.2
+Cflags: -I${includedir} -DGHOSTTY_STATIC
+Libs: ${libdir}/ghostty-vt-static.lib
+Libs.private: 
+Requires.private: 

@@ -1,0 +1,2 @@
+{"type":"assistant","sessionId":"sess-B","cwd":"C:/work/b","timestamp":"2026-11-22T12:00:00.000Z","message":{"id":"m5","model":"claude-sonnet-5-5","usage":{"input_tokens":7,"output_tokens":70,"cache_creation_input_tokens":700,"cache_read_input_tokens":7000}}}
+{"type":"assistant","sessionId":"sess-B","cwd":"C:/work/b","timestamp":"2026-11-18T11:00:00.000Z","message":{"id":"m6","model":"claude-sonnet-5-5","usage":{"input_tokens":9,"output_tokens":90,"cache_creation_input_tokens":900,"cache_read_input_tokens":9000}}}
