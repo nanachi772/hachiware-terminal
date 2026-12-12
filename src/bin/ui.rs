@@ -46,7 +46,7 @@ enum Blk {
     Info(String, bool),
 }
 #[derive(Default)]
-struct Sess { id: u32, name: String, cwd: String, branch: String, state: String, pending: u64, perm_mode: String, model: String, effort: String, run_model: String, run_effort: String, run_perm: String, run_cwd: String, note: String, blocks: Vec<Blk>, partial: String, terms: Vec<u32>, scroll: f32, send_gen: u64, resumable: bool, forkable: bool, queue: Vec<String>, unread: u64, last_note: String, ports: Vec<u64>, dev_urls: Vec<String>, done_at: u64, turns: u64, started: u64, ed: keys::Buffer }
+struct Sess { id: u32, name: String, cwd: String, branch: String, state: String, pending: u64, perm_mode: String, model: String, effort: String, run_model: String, run_effort: String, run_perm: String, run_cwd: String, note: String, blocks: Vec<Blk>, partial: String, terms: Vec<u32>, scroll: f32, send_gen: u64, resumable: bool, forkable: bool, queue: Vec<String>, unread: u64, last_note: String, ports: Vec<u64>, dev_urls: Vec<String>, done_at: u64, turns: u64, started: u64, agent: String, ed: keys::Buffer }
 /// 3.17: one finished command (text from the host, which cut it by OSC 133). `view` = the block shown in place of the live screen (None = live).
 struct BlockUi { n: u32, cmd: String, output: String, exit: Option<i64>, ms: u64 }
 struct TermUi { sid: u32, term: Term, blocks: Vec<BlockUi>, view: Option<usize> }
@@ -63,13 +63,15 @@ struct Model { sessions: BTreeMap<u32, Sess>, terms: BTreeMap<u32, TermUi>, cur:
     // prod19: scene preset, the mascot's tail spring + last finish (stretch), the status panel, the hover tooltip, the last user input (for the sleep pose)
     scene: Scene, tail: anim::Spring, stretch_at: u64, panel: bool, tip: Option<(String, f32, f32)>, last_input: u64, pose_force: Option<Pose>, outline_open: bool, tail_t: u64,
     // prod20: the settings screen (None = closed; Some = open, with the text field being edited), the model/effort menu (session id), the host's config as last read
-    set: Option<SetUi>, menu: Option<u32>, menu_perm: bool, menu_eff: bool, card_menu: Option<u32>, dragging: bool, over_div: bool, cfg: Value, board: bool, board_drawer: bool, board_scroll: f32, board_pin: bool,
+    set: Option<SetUi>, menu: Option<u32>, menu_perm: bool, menu_eff: bool, card_menu: Option<u32>, agent_menu: bool, np: NewPick, dragging: bool, over_div: bool, cfg: Value, board: bool, board_drawer: bool, board_scroll: f32, board_pin: bool,
     lvl: [f32; 5], // prod77: the last five input levels (0..1, newest last) drawn left of the mic button while listening
     mic: Mic, // prod60: the chat box's voice input (idle / listening / converting / fetching the model)
     keypick: Option<usize>, key_rec: bool, key_top: usize, // prod95: the keybinding list (selected row, recording the next key, first row shown)
     ui_zoom: usize, // prod71: the zoom percent of the WHOLE screen (settings row 9 + Ctrl+wheel). Saved in config.json; only ZOOM_STEPS values pass, so the dot-art grain stays a fixed fraction of a logical px
     ime_burst: usize, ime_single: bool, // prod99: chars still to come from an IME commit of 2+ characters (they never open a list) / the last commit was ONE character (a key the IME handled itself: counts as typed)
-    eat_char: Option<char> } // prod97: the WM_CHAR the KEYDOWN just consumed (Tab, Enter, Backspace, Ctrl+], ...), dropped once when it arrives
+    eat_char: Option<char>, // prod97
+    md_copy: Option<(u32, usize, usize)>, // prod116: the code-block copy button last pressed (sid, block key, fence index), so it can say コピー済
+    sel: Option<Sel> } // prod105: the mouse selection in the chat text: the WM_CHAR the KEYDOWN just consumed (Tab, Enter, Backspace, Ctrl+], ...), dropped once when it arrives
 // menu_perm: the open menu is the permission menu (else model / effort)
 #[derive(Default)] struct SetUi { edit: Option<usize>, buf: String }
 /// 3.4: the archive screen. `items` come from the host's `archive` search and are masked (3.16) on arrival;
@@ -122,7 +124,7 @@ impl Model { fn picking(&self) -> bool { self.fontpick.is_some() || self.optpick
 fn settings_rows(m: &Model) -> Vec<usize> {
     let mut v = vec![0usize, 1, 2, 9, 5]; // prod71: the zoom row goes right under the scene row; all other rows keep their order and ids
     if m.cfg["summary_source"].as_str() == Some("local") { v.push(3); }
-    v.extend_from_slice(&[4, 6, 7, 8, 10]); // prod80: 音声モデル goes last, so every earlier row keeps its place
+    v.extend_from_slice(&[4, 6, 7, 8, 10, 11]); // prod80: 音声モデル goes last, so every earlier row keeps its place
     v
 }
 fn settings_h(n: usize) -> f32 { 62.0 + 46.0 * n as f32 + 40.0 } // the pitch stays 46 whenever it fits - every regression that measures rows keeps seeing this exact geometry
@@ -145,7 +147,7 @@ fn keypick_max(ph: f32) -> usize { keys::SPECS.len().saturating_sub(keypick_rows
 fn arch_wheel(a: &mut Arch, notches: f32, h: f32) { let max = a.items.len().saturating_sub(arch_rows_fit(h));
     a.top = ((a.top as i64 + (notches * 3.0).round() as i64).clamp(0, max as i64)) as usize }
 impl Model {
-    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, ime_burst: 0, ime_single: false, eat_char: None } }
+    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, agent_menu: false, np: NewPick::default(), dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, ime_burst: 0, ime_single: false, eat_char: None, md_copy: None, sel: None } }
     /// prod71: the paint-time scale of the WHOLE UI. All drawing stays in LOGICAL points; only the render target's
     /// transform scales, so chat / terminal / sidebar / cat / gauges grow together and a 100% frame is bit-identical.
     fn z(&self) -> f32 { self.ui_zoom as f32 / 100.0 }
@@ -187,6 +189,9 @@ fn card_hover_text(m: &Model, s: &Sess) -> String {
     let rows = panel_rows(m, s); info.extend(rows.into_iter().skip(1)); // [0] is the name (already on the card)
     let mut parts: Vec<String> = Vec::new();
     if let Some(t) = m.summaries.get(&s.id).filter(|t| !t.is_empty()) { parts.push(t.clone()); }
+    // prod134: the card carries no state word; the hover does (and the note the card used to show)
+    parts.push(match (s.state.as_str(), s.pending > 0) { ("running", _) => "実行中", (_, true) => "判断待ち", ("done", _) => "完了", _ => "入力待ち" }.to_string());
+    if !s.last_note.is_empty() { parts.push(s.last_note.clone()); }
     if !info.is_empty() { parts.push(info.join("
 ")); }
     parts.join("
@@ -221,7 +226,7 @@ fn chat_event(m: &mut Model, sid: u32, v: &Value) {
             s.partial.clear();
             for c in v["message"]["content"].as_array().into_iter().flatten() {
                 match c["type"].as_str() {
-                    Some("text") => s.blocks.push(Blk::Asst(jstr(&c["text"]))),
+                    Some("text") => { let t = hachiware::orch::strip(&jstr(&c["text"])); if !t.is_empty() || c["text"].as_str().is_some_and(|x| x.is_empty()) { s.blocks.push(Blk::Asst(t)); } } // prod120: a block-only answer leaves no empty bubble
                     Some("tool_use") => s.blocks.push(Blk::Tool { id: jstr(&c["id"]), name: jstr(&c["name"]), input: hachiware::mask::mask(input_summary(&c["input"]).lines().next().unwrap_or("")), raw: hachiware::mask::mask(&pretty_input(&c["input"])), // 3.16: the opened detail shows the whole input, so it is masked like the rest of the view
                      result: None, open: expand }),
                     _ => {}
@@ -237,6 +242,7 @@ fn chat_event(m: &mut Model, sid: u32, v: &Value) {
         },
         "control_request" if v["request"]["subtype"] == "can_use_tool" =>
             s.blocks.push(Blk::Perm { rid: jstr(&v["request_id"]), tool: jstr(&v["request"]["tool_name"]), input: input_summary(&v["request"]["input"]), answered: None, rule: perm_rule(&v["request"]["permission_suggestions"]), always: false }),
+        "hachiware_orch" => s.blocks.push(Blk::Info(jstr(&v["text"]), false)), // prod120: one short line per delegation step
         "hachiware_answer" | "oreore_answer" => { let rid = jstr(&v["request_id"]); for b in s.blocks.iter_mut() { if let Blk::Perm { rid: r, answered, always, .. } = b { if *r == rid { *answered = Some(v["allow"].as_bool().unwrap_or(false)); *always = v["always"].as_bool().unwrap_or(false); } } } }
         "result" => {
             s.partial.clear();
@@ -285,7 +291,7 @@ fn apply(m: &mut Model, ev: &Value) {
             let s = m.sessions.entry(id).or_default();
             let was_running = s.state == "running";
             s.id = id; s.name = jstr(&ev["name"]); s.cwd = jstr(&ev["cwd"]); s.branch = jstr(&ev["branch"]); s.state = jstr(&ev["state"]);
-            s.pending = ev["pending"].as_u64().unwrap_or(0); s.perm_mode = jstr(&ev["perm_mode"]); s.model = jstr(&ev["model"]); s.effort = jstr(&ev["effort"]); s.run_model = jstr(&ev["run_model"]); s.run_effort = jstr(&ev["run_effort"]); s.run_perm = jstr(&ev["run_perm"]); s.run_cwd = jstr(&ev["run_cwd"]); s.note = jstr(&ev["note"]); s.resumable = ev["resumable"].as_bool().unwrap_or(false); s.forkable = ev["forkable"].as_bool().unwrap_or(false);
+            s.pending = ev["pending"].as_u64().unwrap_or(0); s.perm_mode = jstr(&ev["perm_mode"]); s.agent = jstr(&ev["agent"]); s.model = jstr(&ev["model"]); s.effort = jstr(&ev["effort"]); s.run_model = jstr(&ev["run_model"]); s.run_effort = jstr(&ev["run_effort"]); s.run_perm = jstr(&ev["run_perm"]); s.run_cwd = jstr(&ev["run_cwd"]); s.note = jstr(&ev["note"]); s.resumable = ev["resumable"].as_bool().unwrap_or(false); s.forkable = ev["forkable"].as_bool().unwrap_or(false);
             s.unread = ev["unread"].as_u64().unwrap_or(0); s.turns = ev["turns"].as_u64().unwrap_or(0); s.started = ev["started"].as_u64().unwrap_or(0); s.last_note = jstr(&ev["last_note"]); s.ports = ev["ports"].as_array().into_iter().flatten().filter_map(|x| x.as_u64()).collect();
             let finished = m.replayed && was_running && s.state == "waiting" && s.pending == 0 && s.last_note.starts_with("完了"); // replay on a UI restart must not re-play old finishes
             if finished { s.done_at = now_ms(); }
@@ -561,7 +567,7 @@ const CAT: [&str; 16] = [
     "...XXXXXXXXXX...",
     "................"];
 const IC_GEAR: [&str; 7] = ["..X.X..", ".XXXXX.", "XX...XX", ".X.X.X.", "XX...XX", ".XXXXX.", "..X.X.."];
-const MODEL_PICKS: [&str; 3] = ["sonnet", "opus", "haiku"]; const EFFORT_PICKS: [&str; 3] = ["low", "medium", "high"];
+const MODEL_PICKS: [&str; 3] = ["sonnet", "opus", "haiku"]; const EFFORT_PICKS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"]; // prod130: the whole range `claude --effort` takes
 const IC_MODEL: [&str; 7] = [".X.X.X.", "XXXXXXX", "X.....X", "X.XXX.X", "X.....X", "XXXXXXX", ".X.X.X."]; // prod40: a chip (the model); the effort is the bars icon drawn by effort_icon (was one sliders icon for both)
 const IC_TERM: [&str; 7] = ["XXXXXXX", "X.....X", "XXXXXXX", "X.X...X", "X..X..X", "X.X.XXX", "XXXXXXX"];
 const IC_PLUS: [&str; 7] = ["...X...", "...X...", "...X...", "XXXXXXX", "...X...", "...X...", "...X..."]; // prod36: a plain plus = add (was a box with a plus)
@@ -599,10 +605,25 @@ const IC_MAX: [&str; 7] = ["XXXXXXX", "X.....X", "X.....X", "X.....X", "X.....X"
 const IC_RESTORE: [&str; 7] = ["..XXXXX", "..X...X", "XXXXX.X", "X...XXX", "X...X..", "X...X..", "XXXXX.."];
 const IC_MIC: [&str; 7] = ["..XXX..", "..XXX..", "..XXX..", "X.XXX.X", ".XXXXX.", "...X...", "..XXX.."]; // prod60: a microphone (capsule, cradle, stem, base)
 const IC_STOP: [&str; 7] = [".......", ".XXXXX.", ".XXXXX.", ".XXXXX.", ".XXXXX.", ".XXXXX.", "......."];
+const IC_SLIDERS: [&str; 7] = ["XX.XXXX", ".......", ".......", "XXXXX.X", ".......", ".......", "X.XXXXX"]; // prod134: the pick door (model / permission / orchestrator are chosen before it starts)
+const IC_ORCH: [&str; 7] = ["..XXX..", "..XXX..", "...X...", "XXXXXXX", "X..X..X", "XX.X.XX", "XX.X.XX"]; // prod134: a conductor box above three workers = the 司令塔
+const IC_KEYS: [&str; 7] = [".......", "XXXXXXX", "X.X.X.X", "XXXXXXX", "X.....X", "XXXXXXX", "......."]; // prod134: a keyboard (the key bindings)
+const IC_UNDO: [&str; 7] = ["..X....", ".XX.XX.", "XXXX..X", ".XX...X", "..X...X", ".....X.", "..XXX.."]; // prod134: back to the default
+const IC_SWAP: [&str; 7] = [".......", "..X....", "XXXXXX.", "..X....", ".....X.", ".XXXXXX", ".....X."]; // prod134: replace one
+const IC_SWAPALL: [&str; 7] = ["..X.X..", "XXXXXXX", "..X.X..", ".......", "..X.X..", "XXXXXXX", "..X.X.."]; // prod134: replace all (two rows of swaps)
+const IC_SHIELD: [&str; 7] = ["XXXXXXX", "X..X..X", "X..X..X", "XXXXXXX", ".X.X.X.", "..XXX..", "...X..."]; // prod134: permission = ask every time
+const IC_PEN: [&str; 7] = ["....XX.", "...XXX.", "..XXX..", ".XXX...", "XXX....", "XX.....", "XXXXXX."]; // prod134: permission = edits go through by themselves
+const IC_BOLT: [&str; 7] = ["....XX.", "...XX..", "..XX...", ".XXXXX.", "...XX..", "..XX...", ".XX...."]; // prod134: permission = everything goes through
+const IC_SPARK1: [&str; 7] = ["...X...", "...X...", "..XXX..", "XXXXXXX", "..XXX..", "...X...", "...X..."]; // prod134: Claude Sonnet (one spark)
+const IC_SPARK2: [&str; 7] = ["X..X..X", ".X.X.X.", "..XXX..", "XXXXXXX", "..XXX..", ".X.X.X.", "X..X..X"]; // prod134: Claude Opus (the bigger, eight-ray spark)
+const IC_ANGLE: [&str; 7] = [".......", "..X.X..", ".X...X.", "X.....X", ".X...X.", "..X.X..", "......."]; // prod134: OpenCode <>
+const IC_PROMPT: [&str; 7] = ["XX.....", ".XX....", "..XX...", ".XX....", "XX.....", ".......", "..XXXX."]; // prod134: Codex  >_
+const IC_PEAK: [&str; 7] = ["...X...", "..XXX..", "..X.X..", ".XX.XX.", ".X...X.", "XX...XX", "X.....X"]; // prod134: Antigravity (a peak)
+const IC_RING: [&str; 7] = ["..XXX..", ".X...X.", "X..X..X", "X.XXX.X", "X..X..X", ".X...X.", "..XXX.."]; // prod134: 既定 (a ring with a centre)
 /// which pixel icon a button label gets (and the label with its ASCII-ish prefix glyph removed)
 fn button_icon(label: &str) -> (Option<&'static [&'static str; 7]>, &str) {
     // prod19 #7: in the dot look a button is its icon and nothing else (the hover tooltip names it); the caller draws no label for Some(icon)
-    let ic: Option<&'static [&'static str; 7]> = if label.starts_with("＋ 端末") { Some(&IC_TERM) } else if label.starts_with("＋") || label.starts_with("この場所で新規") { Some(&IC_PLUS) }
+    let ic: Option<&'static [&'static str; 7]> = if label.contains("選ぶ") { Some(&IC_SLIDERS) } else if label.contains("司令塔") { Some(&IC_ORCH) } else if label == "作成" || label == "コピー済" { Some(&IC_CHECK) } else if label == "取得する" { Some(&IC_DOWN) } else if label == "やめる" || label == "×" { Some(&IC_X) } else if label == "キー割り当て" { Some(&IC_KEYS) } else if label == "既定に戻す" { Some(&IC_UNDO) } else if label == "折り畳む" { Some(&IC_BOX_OPEN) } else if label == "次" { Some(&IC_DOWN) } else if label == "置換" { Some(&IC_SWAP) } else if label == "全部" { Some(&IC_SWAPALL) } else if label == "一覧へ戻る" { Some(&IC_BACK) } else if label.starts_with("＋ 端末") { Some(&IC_TERM) } else if label.starts_with("＋") || label.starts_with("この場所で新規") { Some(&IC_PLUS) }
         else if label == "アーカイブ中" { Some(&IC_BOX_OPEN) } else if label.starts_with("アーカイブ") { Some(&IC_BOX) } else if label == "開く" { Some(&IC_FOLDER) } else if label == "固定" { Some(&IC_PIN) } else if label == "固定中" { Some(&IC_PIN_ON) } else if label.starts_with("閉じる") || label == "拒否" || label == "無効" { Some(&IC_X) }
         else if label.starts_with("←") { Some(&IC_BACK) } else if label == "今後も許可" { Some(&IC_CHECK2) } else if label.ends_with("許可") { Some(&IC_CHECK) } else if label.starts_with("未読") { Some(&IC_BELL) }
         else if label == "設定" { Some(&IC_GEAR) } else if label == "作業フォルダ" { Some(&IC_FOLDER) } else if label == "送信" { Some(&IC_UP) } else if label == "音声" { Some(&IC_MIC) } else if label == "停止" { Some(&IC_STOP) } else if label == "変換中" { Some(&IC_CLOCK) } else if label == "取得中" { Some(&IC_DOWN) } else if label.starts_with("モデル") { Some(&IC_MODEL) } else if label.starts_with("▶") { Some(&IC_PLAY) } else if label == "ライブ" { Some(&IC_BACKTERM) } else if label == "コピー" { Some(&IC_COPY) } else if label.starts_with("Board") { Some(&IC_BOARD) } else if label == "確認済み" { Some(&IC_CHECK) } else { None };
@@ -623,6 +644,11 @@ fn tip_text(a: &Act, m: &Model) -> Option<String> {
         Act::ArchSidePick(i) => m.arch_items.get(*i).map(|r| format!("{}（{}）\n{}", hachiware::mask::mask(&jstr(&r["title"])), jstr(&r["ended"]), hachiware::mask::mask(&jstr(&r["cwd"])))), // prod39: the row is short, the hover carries the whole title and folder
         Act::Mic => Some(mic_tip(m.mic, voice_kind(&m.cfg)).to_string()),
         Act::NoticeCopy => Some("クリックでコピー".into()),
+        Act::NewOrchTog => Some(format!("司令塔: {}（作業ごとに振り分ける。Claude のみ）", if m.np.orch { "オン" } else { "オフ" })),
+        Act::NewPerm(k) => Some(format!("自動設定: {}", perm_label(PERM_PICKS[(*k).min(PERM_PICKS.len() - 1)]))),
+        Act::NewMk(k) => Some(format!("モデル: {}", NEW_MODELS[(*k).min(NEW_MODELS.len() - 1)].0)),
+        Act::NewEff(k) => Some(format!("エフォート: {}{}", if *k == 0 { "既定" } else { EFFORT_PICKS[(*k - 1).min(EFFORT_PICKS.len() - 1)] }, if m.np.claude() { "" } else { "（Claude のみ）" })),
+        Act::JumpUnread => Some(format!("未読へ移動（{}件）", m.sessions.values().filter(|s| s.unread > 0).count())),
         Act::Usage => usage_tip(&m.usage), // prod21/48: the gauge face carries no numbers; the hover carries the percentage only
         Act::UsageBar(i) => usage_gauges(&m.usage).get(*i).map(usage_pct),
         _ => tip_for(a).map(String::from),
@@ -647,12 +673,29 @@ fn mascot_state_text(m: &Model) -> String {
 fn scene_label(s: Scene) -> &'static str { match s { Scene::Normal => "動く", Scene::Focus => "静止", Scene::Eco => "省電" } }
 /// prod27: a model / effort / permission / folder pick that the live child has not started with yet (it applies at the next start / resume)
 fn pend_start(s: &Sess) -> bool { s.state != "done" && (s.model != s.run_model || s.effort != s.run_effort || (!s.run_perm.is_empty() && s.perm_mode != s.run_perm) || (!s.run_cwd.is_empty() && s.cwd != s.run_cwd)) }
+/// prod127 / prod130: the new-session popup's independent picks (the door "+ 選ぶ"), in the order the popup draws them: 司令塔 switch, permission, model, effort. Reset every time it opens.
+/// eff: 0 = Claude Code's own default, 1.. = EFFORT_PICKS[eff - 1].
+#[derive(Clone, Copy, Default)] struct NewPick { mk: usize, perm: usize, orch: bool, eff: usize }
+/// (label, agent, Claude model). Rows are in the order the popup draws them.
+const NEW_MODELS: [(&str, &str, &str); 5] = [("Claude Sonnet", "claude", "sonnet"), ("Claude Opus", "claude", "opus"), ("OpenCode（無料 DeepSeek）", "opencode", ""), ("Codex", "codex", ""), ("Antigravity", "antigravity", "")];
+impl NewPick {
+    fn claude(&self) -> bool { NEW_MODELS[self.mk.min(NEW_MODELS.len() - 1)].1 == "claude" }
+    /// the `new` request for these picks: explicit agent / model / permission / 司令塔 / 慎重, no template (the host starts from its default template and applies them)
+    fn request(&self, token: &str) -> Value {
+        let (_, agent, model) = NEW_MODELS[self.mk.min(NEW_MODELS.len() - 1)]; let cl = agent == "claude";
+        let mut v = json!({"cmd":"new","agent":agent,"permission_mode":PERM_PICKS[self.perm.min(PERM_PICKS.len() - 1)],"orch":cl && self.orch,"ui_token":token});
+        if cl { v["model"] = model.into(); v["effort"] = if self.eff == 0 { "" } else { EFFORT_PICKS[(self.eff - 1).min(EFFORT_PICKS.len() - 1)] }.into(); } v
+    }
+}
 const PERM_PICKS: [&str; 3] = ["default", "acceptEdits", "bypassPermissions"]; // prod33 (user decision 2026-11-28): 全部自動 is selectable here; over the pipe (ctl) it still is not
+/// prod119: the name above an assistant message follows the session's agent
+fn is_cli(agent: &str) -> bool { matches!(agent, "opencode" | "codex" | "antigravity") } // prod124: every agent that runs through hachiware-agent (not Claude Code)
+fn who_label(th: &Theme, agent: &str) -> &'static str { match (agent, th.look == Look::Gilt) { ("opencode", true) => "◆ opencode", ("opencode", false) => "opencode", ("codex", true) => "◆ codex", ("codex", false) => "codex", ("antigravity", true) => "◆ antigravity", ("antigravity", false) => "antigravity", (_, true) => "◆ claude", _ => "claude" } }
 fn pick_label(v: &str) -> &str { if v.is_empty() { "既定" } else { v } }
 fn tip_for(a: &Act) -> Option<&'static str> {
     Some(match a {
-        Act::BoardPin => "Board の右に固定", Act::New => "新規セッション", Act::JumpUnread => "未読へ移動", Act::ArchOpen => "アーカイブを開く", Act::ArchShut => "アーカイブを畳む", Act::ArchSearch => "アーカイブを検索（全画面）", Act::ArchClose => "閉じる", Act::ArchBack => "一覧へ戻る", Act::ArchNew(_) => "この場所で新規セッション",
-        Act::Open(..) => "開く", Act::OpenTerm => "端末を開く", Act::Answer(_, _, true) => "許可", Act::Answer(_, _, false) => "拒否", Act::AnswerAlways(..) => "今後も許可",
+        Act::BoardPin => "Board の右に固定", Act::New => "新規セッション", Act::AgentMenu => "モデル・権限・司令塔を選んで新規セッション", Act::NewMk(_) => "モデル", Act::NewPerm(_) => "権限モード", Act::NewOrchTog => "司令塔", Act::NewEff(_) => "エフォート", Act::NewGo => "この内容で作成", Act::AskYes => "取得する", Act::AskNo => "やめる", Act::KeyOpen => "キー割り当て", Act::KeyResetAll => "すべて既定に戻す", Act::FindNext => "次を探す（Enter）", Act::FindOne => "この1件を置換（Ctrl+Enter）", Act::FindAll => "すべて置換", Act::FindClose => "検索を閉じる（Esc）", Act::NewOrch => "司令塔で新規セッション", Act::JumpUnread => "未読へ移動", Act::ArchOpen => "アーカイブを開く", Act::ArchShut => "アーカイブを畳む", Act::ArchSearch => "アーカイブを検索（全画面）", Act::ArchClose => "閉じる", Act::ArchBack => "一覧へ戻る", Act::ArchNew(_) => "この場所で新規セッション",
+        Act::MdCopy(..) => "コードをコピー", Act::Open(..) => "開く", Act::OpenTerm => "端末を開く", Act::Answer(_, _, true) => "許可", Act::Answer(_, _, false) => "拒否", Act::AnswerAlways(..) => "今後も許可",
         Act::BlockPrev(_) => "前のコマンド", Act::BlockNext(_) => "次のコマンド", Act::BlockLive(_) => "ライブへ戻る", Act::BlockCopy(_) => "コピー", Act::Kill(_) => "終了", Act::Resume(_) => "再開", Act::Drop(_) | Act::Archive(_) => "アーカイブ",
         Act::Send => "送信（Enter）", Act::Mic => "音声入力", Act::NoticeClose => "閉じる", Act::OpenLogs => "端末ログのフォルダを開く", Act::CardMenu(_) => "メニュー", Act::Fork(_) => "この会話を引き継いで新しいセッションを作る", Act::OpenWorkdir => "作業フォルダを開く", Act::Scene => "アニメーション切替（動く／静止／省電）", Act::ModelMenu(_) => "モデル", Act::EffortMenu(_) => "エフォート", Act::Panel(_) => "コンテキスト残量・内訳", Act::Mascot => "状態とコンテキスト内訳", Act::SetOpen => "設定", Act::SetClose => "閉じる", Act::CloseTerm(_) => "端末を閉じる", Act::BoardToggle => "Board 表示の切替", Act::BoardClose => "閉じる（Esc）", Act::BoardDone(_) => "確認済み（アーカイブして Board から外す）", _ => return None,
     })
@@ -692,8 +735,9 @@ unsafe fn list_fonts(dw: &IDWriteFactory) -> Vec<String> {
 /// the dot frame colour: near-white dots on the charcoal ground (the design sample's #f4f1ea family), a touch below the text so frames stay quiet
 fn frame_c(th: &Theme) -> u32 { if is_light(th.bg) { mix(th.bg, th.text, 0.8) } else { mix(th.bg, 0xf4f1ea, 0.8) } }
 fn mix(a: u32, b: u32, t: f32) -> u32 { let ch = |s: u32| (((a >> s & 255) as f32 * (1.0 - t) + (b >> s & 255) as f32 * t).round() as u32) & 255; ch(16) << 16 | ch(8) << 8 | ch(0) }
-struct G { d2d: ID2D1Factory, dw: IDWriteFactory, ui: IDWriteTextFormat, ui_b: IDWriteTextFormat, ui_s: IDWriteTextFormat, ui_h: IDWriteTextFormat, mono: IDWriteTextFormat, mono_s: IDWriteTextFormat, tf: IDWriteTextFormat, tf_b: IDWriteTextFormat, cw: f32, ch: f32 }
-#[derive(Clone)] enum Act { BoardPin, Select(u32), New, Kill(u32), Resume(u32), Drop(u32), Archive(u32), JumpUnread, Unqueue(u32, usize), OpenTerm, Open(String, String), BlockPrev(u32), BlockNext(u32), BlockCopy(u32), BlockLive(u32), Tool(u32, usize), Answer(u32, String, bool), AnswerAlways(u32, String), FocusChat, FocusTerm(u32), CloseTerm(u32), WinMin, WinMax, WinClose, ArchOpen, ArchShut, ArchSearch, ArchSidePick(usize), ArchClose, ArchPick(usize), ArchBack, ArchNew(String), Scene, Panel(u32), Mascot, Jump(usize), BoardToggle, BoardPick(u32), BoardClose, BoardDone(u32),
+struct G { d2d: ID2D1Factory, dw: IDWriteFactory, ui: IDWriteTextFormat, ui_b: IDWriteTextFormat, ui_s: IDWriteTextFormat, ui_h: IDWriteTextFormat, mono: IDWriteTextFormat, mono_s: IDWriteTextFormat, tf: IDWriteTextFormat, tf_b: IDWriteTextFormat, cw: f32, ch: f32, mono_name: Vec<u16> }
+// prod116: MdCopy(sid, block key, fence index) = the copy button of fence #3 of chat block #2
+#[derive(Clone)] enum Act { BoardPin, Select(u32), New, AgentMenu, NewMk(usize), NewPerm(usize), NewOrchTog, NewEff(usize), NewGo, NewOrch, Kill(u32), Resume(u32), Drop(u32), Archive(u32), JumpUnread, Unqueue(u32, usize), OpenTerm, Open(String, String), BlockPrev(u32), BlockNext(u32), BlockCopy(u32), BlockLive(u32), MdCopy(u32, usize, usize), Tool(u32, usize), Answer(u32, String, bool), AnswerAlways(u32, String), FocusChat, FocusTerm(u32), CloseTerm(u32), WinMin, WinMax, WinClose, ArchOpen, ArchShut, ArchSearch, ArchSidePick(usize), ArchClose, ArchPick(usize), ArchBack, ArchNew(String), Scene, Panel(u32), Mascot, Jump(usize), BoardToggle, BoardPick(u32), BoardClose, BoardDone(u32),
     // prod20: settings screen (open / close / a row), model & effort menu (open / close / pick), and the click-eater behind an overlay
     SetOpen, SetClose, SetRow(usize), ModelMenu(u32), MenuClose, PickModel(u32, &'static str), PickEffort(u32, &'static str), PickPerm(u32, &'static str), Usage, UsageBar(usize), Divider, BandCwd(u32), BandBranch(u32), BandPerm(u32), EffortMenu(u32), OpenLogs, OpenWorkdir, CardMenu(u32), Fork(u32), Send, PickFont(usize), FontClose, Mic, NoticeCopy, NoticeClose, AskYes, AskNo, KeyOpen, KeyRow(usize), KeyResetAll, KeyClose, FindField(u8), FindNext, FindPrev, FindOne, FindAll, FindClose, Nop } // prod9: the integrated title bar's three buttons join the same table as everything else
 struct Hit { r: D2D_RECT_F, a: Act }
@@ -811,11 +855,98 @@ fn tip_anchor(hits: &[Hit], act: Option<&Act>, x: f32, y: f32) -> (f32, f32) {
     (x, y)
 }
 fn hit_at(hits: &[Hit], x: f32, y: f32) -> Option<Act> { hits.iter().find(|hh| inside(&hh.r, x, y)).map(|hh| hh.a.clone()) }
+
+// ---------------------------------------------------------------- prod105: selecting chat text with the mouse
+// The selection lives in CONTENT coordinates (block index, UTF-16 offset), never in pixels, so scrolling, new messages and streaming
+// text do not move it. The text of a block comes from `block_text` (the very string the layout is built from), so a copy never
+// depends on what the last frame happened to show. The streaming text is the virtual block `blocks.len()` (that is where the finished message lands).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)] struct Pos(usize, u32);
+#[derive(Clone, Copy)] struct Sel { sid: u32, a: Pos, f: Pos, down: bool }
+/// one drawn text run of the last frame: what a pointer position can be turned back into
+struct TRun { key: usize, lay: IDWriteTextLayout, ox: f32, oy: f32, h: f32, len: u32 }
+thread_local! { static RUNS: std::cell::RefCell<(Vec<TRun>, Option<(f32, f32, f32, f32)>)> = std::cell::RefCell::new((Vec::new(), None)); } // (runs top to bottom, the reading area l,t,r,b)
+// prod114: Markdown in the assistant's text. The layout, the selection and the copy all use the DISPLAYED text (markers removed); `MD_COLS` is how many mono cells the last frame's column held (tables are cut to it)
+thread_local! { static MD_COLS: std::cell::Cell<usize> = std::cell::Cell::new(80); }
+fn asst_md(t: &str) -> hachiware::md::Md { hachiware::md::render(&hachiware::orch::strip(t), MD_COLS.with(|c| c.get())) } // prod120: the delegation block is an internal detail, never shown
+fn tool_body(raw: &str, result: Option<&str>) -> String { format!("{raw}\n── 結果 ──\n{}", result.unwrap_or("(実行中…)")).chars().take(3000).collect() }
+fn perm_text(tool: &str, input: &str, rule: Option<&str>) -> String { format!("承認が必要です: {tool}\n{input}{}", rule.map(|r| format!("\nルール候補: {r}")).unwrap_or_default()) }
+/// the text a block shows as one selectable run (None: nothing to select, e.g. a folded tool row)
+fn block_text(b: &Blk) -> Option<String> {
+    match b { Blk::Asst(t) => Some(asst_md(t).text), Blk::User(t) | Blk::Info(t, _) => Some(t.clone()),
+        Blk::Tool { raw, result, open: true, .. } => Some(tool_body(raw, result.as_deref())),
+        Blk::Perm { tool, input, rule, .. } => Some(perm_text(tool, input, rule.as_deref())), _ => None }
+}
+fn sel_src(s: &Sess, key: usize) -> Option<String> {
+    if key < s.blocks.len() { block_text(&s.blocks[key]) } else if key == s.blocks.len() && !s.partial.is_empty() { Some(asst_md(&s.partial).text) } else { None }
+}
+/// prod116: the raw code of fence #i of chat block `key` (key == blocks.len() = the streaming partial). Only a CLOSED fence is in
+/// `Md::fences`, so an unfinished one can never be copied half-way.
+fn fence_text(s: &Sess, key: usize, i: usize) -> Option<String> {
+    let src = if key < s.blocks.len() { match &s.blocks[key] { Blk::Asst(t) => t.clone(), _ => return None } }
+        else if key == s.blocks.len() && !s.partial.is_empty() { s.partial.clone() } else { return None };
+    let md = asst_md(&src); let &(a, b) = md.fences.get(i)?; Some(utf16_slice(&md.text, a, b))
+}
+fn utf16_slice(t: &str, a: u32, b: u32) -> String { let u: Vec<u16> = t.encode_utf16().collect(); let (a, b) = ((a as usize).min(u.len()), (b as usize).min(u.len())); if a >= b { String::new() } else { String::from_utf16_lossy(&u[a..b]) } }
+/// the text between two positions (either order); blocks are joined by a blank line, offsets past the end are clamped
+fn sel_extract(s: &Sess, a: Pos, f: Pos) -> String {
+    let (lo, hi) = if a <= f { (a, f) } else { (f, a) };
+    let mut parts = Vec::new();
+    for key in lo.0..=hi.0.min(s.blocks.len()) {
+        let Some(t) = sel_src(s, key) else { continue };
+        let n = t.encode_utf16().count() as u32;
+        let mut p = utf16_slice(&t, if key == lo.0 { lo.1 } else { 0 }, if key == hi.0 { hi.1 } else { n });
+        if key >= s.blocks.len() || matches!(s.blocks[key], Blk::Asst(_)) { p = hachiware::md::copy_plain(&p); } // prod114: no table rules / bars in the copy
+        if !p.is_empty() { parts.push(p); }
+    }
+    parts.join("\n\n")
+}
+/// what Ctrl+C copies from the conversation: the selection of the open session, if it holds any text
+fn sel_copy_text(m: &Model) -> Option<String> {
+    let sel = m.sel?; if Some(sel.sid) != m.cur { return None; }
+    let t = sel_extract(m.sessions.get(&sel.sid)?, sel.a, sel.f); (!t.is_empty()).then_some(t)
+}
+/// the chat text position under (x,y) in logical px. A gap between messages snaps to the end of the one above; above / below everything, to the first / last run.
+unsafe fn sel_pos_at(x: f32, y: f32) -> Option<Pos> {
+    RUNS.with(|r| { let r = r.borrow(); let runs = &r.0; runs.first()?;
+        let mut prev: Option<&TRun> = None;
+        for t in runs {
+            if y < t.oy { return Some(match prev { Some(p) => Pos(p.key, p.len), None => Pos(t.key, 0) }); }
+            if y <= t.oy + t.h {
+                let (mut trail, mut ins, mut hm) = (windows::core::BOOL(0), windows::core::BOOL(0), DWRITE_HIT_TEST_METRICS::default());
+                if t.lay.HitTestPoint(x - t.ox, y - t.oy, &mut trail, &mut ins, &mut hm).is_err() { return Some(Pos(t.key, 0)); }
+                return Some(Pos(t.key, (hm.textPosition + if trail.as_bool() { hm.length } else { 0 }).min(t.len)));
+            }
+            prev = Some(t);
+        }
+        prev.map(|p| Pos(p.key, p.len)) })
+}
+fn sel_ok(m: &Model) -> bool { m.cur.is_some() && m.set.is_none() && m.arch.is_none() && !m.picking() && m.menu.is_none() && m.card_menu.is_none() && !m.agent_menu && !(m.board && !m.board_drawer) }
+/// button down at (x,y): starts a selection when the point is in the reading area. Returns whether one started (the window then captures the mouse).
+unsafe fn sel_down(m: &mut Model, x: f32, y: f32) -> bool {
+    m.sel = None;
+    let area = RUNS.with(|r| r.borrow().1);
+    let Some((l, t, r, b)) = area else { return false };
+    if !sel_ok(m) || x < l || x > r || y < t || y > b { return false; }
+    let (Some(sid), Some(p)) = (m.cur, sel_pos_at(x, y)) else { return false };
+    m.sel = Some(Sel { sid, a: p, f: p, down: true }); m.focus = Focus::Chat; m.dirty = true; true
+}
+/// pointer moved while the button is held: the far end follows; past the top / bottom edge the conversation scrolls on each move
+unsafe fn sel_move(m: &mut Model, x: f32, y: f32) {
+    let Some(sel) = m.sel.filter(|s| s.down) else { return };
+    let area = RUNS.with(|r| r.borrow().1);
+    if let (Some((_, t, _, b)), Some(s)) = (area, m.sessions.get_mut(&sel.sid)) { if y < t { s.scroll += 24.0; } else if y > b { s.scroll = (s.scroll - 24.0).max(0.0); } }
+    if let Some(p) = sel_pos_at(x, y) { if let Some(s) = m.sel.as_mut() { s.f = p; } }
+    m.dirty = true;
+}
+/// button up: a plain click (nothing dragged) leaves no selection
+fn sel_up(m: &mut Model) {
+    if let Some(s) = m.sel.as_mut().filter(|s| s.down) { s.down = false; if s.a == s.f { m.sel = None; } m.dirty = true; }
+}
 /// short name for an action, used by --dump-hits and --click output so scripts can assert on it
 fn act_label(a: &Act) -> String {
     match a {
-        Act::Select(i) => format!("select {i}"), Act::New => "new".to_string(), Act::Kill(i) => format!("kill {i}"), Act::Resume(i) => format!("resume {i}"), Act::Drop(i) => format!("drop {i}"), Act::Archive(i) => format!("archive {i}"), Act::JumpUnread => "jump_unread".to_string(), Act::Unqueue(i, n) => format!("unqueue {i} {n}"),
-        Act::Open(t, _) => format!("open {t}"), Act::BlockPrev(t) => format!("block_prev {t}"), Act::BlockNext(t) => format!("block_next {t}"), Act::BlockCopy(t) => format!("block_copy {t}"), Act::BlockLive(t) => format!("block_live {t}"),
+        Act::Select(i) => format!("select {i}"), Act::New => "new".to_string(), Act::AgentMenu => "agent_menu".to_string(), Act::NewMk(i) => format!("new_mk {i}"), Act::NewPerm(i) => format!("new_perm {i}"), Act::NewOrchTog => "new_orch_tog".to_string(), Act::NewEff(i) => format!("new_eff {i}"), Act::NewGo => "new_go".to_string(), Act::NewOrch => "new_orch".to_string(), Act::Kill(i) => format!("kill {i}"), Act::Resume(i) => format!("resume {i}"), Act::Drop(i) => format!("drop {i}"), Act::Archive(i) => format!("archive {i}"), Act::JumpUnread => "jump_unread".to_string(), Act::Unqueue(i, n) => format!("unqueue {i} {n}"),
+        Act::Open(t, _) => format!("open {t}"), Act::BlockPrev(t) => format!("block_prev {t}"), Act::BlockNext(t) => format!("block_next {t}"), Act::BlockCopy(t) => format!("block_copy {t}"), Act::BlockLive(t) => format!("block_live {t}"), Act::MdCopy(sid, key, i) => format!("md_copy {sid} {key} {i}"),
         Act::OpenTerm => "open_term".to_string(), Act::Tool(_, _) => "tool".to_string(), Act::Answer(..) => "answer".to_string(),
         Act::AnswerAlways(..) => "answer_always".to_string(), Act::FocusChat => "focus_chat".to_string(), Act::Send => "send".to_string(), Act::NoticeCopy => "notice_copy".to_string(), Act::NoticeClose => "notice_close".to_string(), Act::AskYes => "ask_yes".to_string(), Act::AskNo => "ask_no".to_string(), Act::OpenLogs => "open_logs".to_string(), Act::CardMenu(i) => format!("card_menu {i}"), Act::Fork(i) => format!("fork {i}"), Act::OpenWorkdir => "open_workdir".to_string(), Act::EffortMenu(i) => format!("effort_menu {i}"), Act::PickFont(i) => format!("pick_font {i}"), Act::FontClose => "font_close".to_string(), Act::Mic => "mic".to_string(),
         Act::FocusTerm(t) => format!("focus_term {t}"), Act::CloseTerm(t) => format!("close_term {t}"),
@@ -851,11 +982,27 @@ impl G {
         let _ = ui.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 25.0, 19.0);
         G { ui, ui_b: mk(sans, DWRITE_FONT_WEIGHT_BOLD, 14.5), ui_s: mk(sans, DWRITE_FONT_WEIGHT_NORMAL, 12.0), ui_h: mk(sans, DWRITE_FONT_WEIGHT_BOLD, 18.0),
             mono: mk(monof, DWRITE_FONT_WEIGHT_NORMAL, 13.0), mono_s: mk(monof, DWRITE_FONT_WEIGHT_NORMAL, 11.0),
-            tf_b: mk(monof, DWRITE_FONT_WEIGHT_BOLD, 16.0), tf, cw: tm.widthIncludingTrailingWhitespace.round(), ch: tm.height.ceil(), d2d, dw }
+            tf_b: mk(monof, DWRITE_FONT_WEIGHT_BOLD, 16.0), tf, cw: tm.widthIncludingTrailingWhitespace.round(), ch: tm.height.ceil(), mono_name: mname.clone(), d2d, dw }
     }
     unsafe fn lay(&self, s: &str, f: &IDWriteTextFormat, w: f32) -> IDWriteTextLayout {
         let u: Vec<u16> = s.encode_utf16().collect();
         self.dw.CreateTextLayout(&u, f, w.max(10.0), 100000.0).unwrap()
+    }
+    /// prod114: bold / italic / mono ranges of a Markdown text onto its layout
+    unsafe fn md_style(&self, l: &IDWriteTextLayout, md: &hachiware::md::Md) {
+        use hachiware::md::St;
+        let u: Vec<u16> = md.text.encode_utf16().collect(); let l1 = l.cast::<IDWriteTextLayout1>().ok();
+        let mw = self.width(&self.lay("M", &self.mono, 200.0));
+        for &(a, b, st) in &md.spans { let r = DWRITE_TEXT_RANGE { startPosition: a, length: b - a };
+            match st {
+                St::Bold => { let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, r); }
+                St::Italic => { let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, r); }
+                St::Head => { let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, r); let _ = l.SetFontSize(16.5, r); }
+                St::Block => { if let Some(l1) = &l1 { // every wide character takes exactly 2 mono cells (the fallback font's own widths differ), so table columns line up
+                        for (x, y) in hachiware::md::wide_ranges(&String::from_utf16_lossy(&u[a as usize..b as usize])) { let _ = l1.SetCharacterSpacing(0.0, 0.0, 2.0 * mw, DWRITE_TEXT_RANGE { startPosition: a + x, length: y - x }); } }
+                    let _ = l.SetFontFamilyName(PCWSTR(self.mono_name.as_ptr()), r); let _ = l.SetFontSize(13.0, r); }
+                St::Code => { let _ = l.SetFontFamilyName(PCWSTR(self.mono_name.as_ptr()), r); let _ = l.SetFontSize(13.0, r); }
+            } }
     }
     unsafe fn height(&self, l: &IDWriteTextLayout) -> f32 { let mut tm = DWRITE_TEXT_METRICS::default(); l.GetMetrics(&mut tm).unwrap(); tm.height }
     unsafe fn width(&self, l: &IDWriteTextLayout) -> f32 { let mut tm = DWRITE_TEXT_METRICS::default(); l.GetMetrics(&mut tm).unwrap(); tm.widthIncludingTrailingWhitespace }
@@ -993,8 +1140,28 @@ impl Frame<'_> {
             Look::Frame => { if primary { self.fshape(r, c, 7.0, 1.0); th.on_acc } else { self.sshape(r, c, 7.0, 1.0); c } }
             Look::Gilt => { if primary { self.fshape(r, c, 8.0, 1.0); th.on_acc } else { self.fshape(r, mix(th.bg, 0xffffff, 0.04), 8.0, 1.0); self.sshape(r, mix(th.bg, 0xffffff, 0.17), 8.0, 1.0); if c == th.acc { th.text } else { c } } }
         };
+        if let (Some(ic), _) = button_icon(label) { self.px_icon(ic, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, tc); self.hits.push(Hit { r, a }); return; } // prod134: the flat looks follow the dot look - a known button is its icon, no word
         let l = self.g.lay(label, &self.g.ui_s, 1000.0); let wd = self.g.width(&l);
         self.text(&l, r.left + (r.right - r.left - wd) / 2.0, r.top + (r.bottom - r.top - 16.0) / 2.0, tc);
+        self.hits.push(Hit { r, a });
+    }
+    /// prod134: the icon of one permission mode (pick = PERM_PICKS index)
+    fn perm_icon(mode: &str) -> &'static [&'static str; 7] { match mode { "acceptEdits" => &IC_PEN, "bypassPermissions" => &IC_BOLT, _ => &IC_SHIELD } }
+    /// prod134: the glyph of a model pick: the Claude models by name, the other CLIs by agent
+    fn model_icon(agent: &str, model: &str) -> &'static [&'static str; 7] { match (agent, model) { ("opencode", _) => &IC_ANGLE, ("codex", _) => &IC_PROMPT, ("antigravity", _) => &IC_PEAK, (_, "opus") => &IC_SPARK2, (_, "sonnet") => &IC_SPARK1, _ => &IC_MODEL } }
+    /// prod134: five effort bars (level 0 = 既定: all dim, 1..5 = low..max filled up to that many)
+    unsafe fn effort5(&self, cx: f32, cy: f32, level: usize, c: u32) {
+        let (x0, y0) = (cx - 13.0, cy - 10.0);
+        for i in 0..5usize {
+            let hgt = 4.0 + 3.0 * i as f32; let col = if i < level { c } else { mix(self.th.bg, c, 0.3) }; self.br.SetColor(&rgb(col));
+            let px = (x0 + i as f32 * 6.0).round(); self.rt.FillRectangle(&rect(px, (y0 + 20.0 - hgt).round(), px + 4.0, (y0 + 20.0).round()), &self.br);
+        }
+    }
+    /// prod117: the code-block copy button in the dot look = the bare 7x7 pixel icon like every other dot button (a frame's 4px lattice clashes with the icon's 3px one); a check once copied;
+    /// the hover tooltip says コピー). Other looks keep the normal word button so each theme keeps one shape language.
+    unsafe fn copy_button(&mut self, done: bool, r: D2D_RECT_F, c: u32, a: Act) {
+        if !self.th.dot { return self.button(if done { "コピー済" } else { "コピー" }, r, c, false, a); }
+        self.px_icon(&IC_COPY, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, if done { self.th.ring } else { c }); // prod117d: copied = the theme accent (th.ring; th.acc is the inverted white/black in the dot look)
         self.hits.push(Hit { r, a });
     }
     unsafe fn input_box(&self, r: D2D_RECT_F, focused: bool) {
@@ -1140,6 +1307,65 @@ impl Frame<'_> {
         if r.right <= r.left || r.bottom <= r.top { return; }
         self.fill(rect(r.left, r.bottom - 1.0, r.right, r.bottom), self.th.acc);
         lk.push(Hit { r, a: Act::Open(target.to_string(), cwd.to_string()) });
+    }
+    /// prod114: the dark ground behind `code` and code / table blocks (call before the text; blocks span the whole column width `w`)
+    unsafe fn md_bg(&self, md: &hachiware::md::Md, lay: &IDWriteTextLayout, ox: f32, oy: f32, w: f32) {
+        let c = mix(self.th.bg, self.th.text, 0.10);
+        for &(a, b, st) in &md.spans {
+            let block = match st { hachiware::md::St::Block => true, hachiware::md::St::Code => false, _ => continue };
+            let mut n = 0u32; let _ = lay.HitTestTextRange(a, b - a, ox, oy, None, &mut n);
+            let mut v = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+            if n == 0 || lay.HitTestTextRange(a, b - a, ox, oy, Some(&mut v), &mut n).is_err() { continue; }
+            if block { let (t, bt) = v.iter().take(n as usize).fold((f32::MAX, 0f32), |(t, bt), k| (t.min(k.top), bt.max(k.top + k.height))); self.fill(rect(ox - 8.0, t - 3.0, ox + w + 4.0, bt + 3.0), c); }
+            else { for k in v.iter().take(n as usize) { self.fill(rect(k.left - 2.0, k.top + 2.0, k.left + k.width + 2.0, k.top + k.height - 2.0), c); } }
+        }
+    }
+    /// prod116: one small copy button per closed ``` fence. It sits on the free right end of the lowest line that leaves room,
+    /// else in the blank space under the block. Either way it never covers code and never moves the layout.
+    unsafe fn md_copy_buttons(&mut self, m: &Model, sid: u32, key: usize, md: &hachiware::md::Md, lay: &IDWriteTextLayout, ox: f32, oy: f32, right: f32, limit: f32, clip: D2D_RECT_F) {
+        let u: Vec<u16> = md.text.encode_utf16().collect();
+        for (i, &(a, b)) in md.fences.iter().enumerate() {
+            if b <= a { continue; }
+            let mut n = 0u32; let _ = lay.HitTestTextRange(a, b - a, ox, oy, None, &mut n);
+            if n == 0 { continue; }
+            let mut v = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+            if lay.HitTestTextRange(a, b - a, ox, oy, Some(&mut v), &mut n).is_err() || n == 0 { continue; }
+            let v = &v[..n as usize];
+            let bot = v.iter().map(|k| k.top + k.height).fold(0f32, f32::max);
+            let (bw, bh) = (if self.th.dot { 34.0 } else { 68.0 }, 24.0); // prod117: the dot look is a 34x24 icon cell (the 19px icon + room to press); other looks keep the word
+            let mut r = None;
+            // the bottom-most line that leaves room on its right end (usually the last one; a full-width last line must not hide the
+            // button when a shorter line above it can hold it)
+            // prod117b: top-right like the phone - the top-most line that leaves room (usually the first)
+            if let Some(k) = v.iter().filter(|k| right - bw >= k.left + k.width + 8.0).min_by(|x, y| x.top.total_cmp(&y.top)) {
+                r = Some(rect(right - bw, k.top + (k.height - bh) / 2.0, right, k.top + (k.height + bh) / 2.0));
+            }
+            if r.is_none() { // else the blank space under the block - only when the next real line (or the message end) is far enough
+                let mut k = b as usize; while k < u.len() && u[k] == b'\n' as u16 { k += 1; }
+                let next_top = if k < u.len() {
+                    let (mut x, mut y, mut hm) = (0f32, 0f32, DWRITE_HIT_TEST_METRICS::default());
+                    if lay.HitTestTextPosition(k as u32, false, &mut x, &mut y, &mut hm).is_err() { f32::MAX } else { y }
+                } else { f32::MAX };
+                if bot + 5.0 + bh <= next_top.min(limit) { r = Some(rect(right - bw, bot + 5.0, right, bot + 5.0 + bh)); }
+            }
+            let Some(r) = r else { continue };
+            if r.left < clip.left || r.right > clip.right || r.top < clip.top || r.bottom > clip.bottom { continue; } // half scrolled away: no button to press
+            self.copy_button(m.md_copy == Some((sid, key, i)) || std::env::var_os("HACHIWARE_SHOW_COPIED").is_some(), r, if self.th.dot { self.th.dim } else { self.th.acc }, Act::MdCopy(sid, key, i)); // prod117b: the dot icon in the muted text colour
+        }
+    }
+    /// prod105: registers a text run of the chat (so the pointer can find it) and paints its selected part BEHIND the text (call before drawing the text)
+    unsafe fn sel_run(&self, m: &Model, key: usize, text: &str, lay: &IDWriteTextLayout, ox: f32, oy: f32, base: u32) {
+        let (len, h) = (text.encode_utf16().count() as u32, self.g.height(lay));
+        RUNS.with(|r| r.borrow_mut().0.push(TRun { key, lay: lay.clone(), ox, oy, h, len }));
+        let Some(sel) = m.sel.filter(|s| Some(s.sid) == m.cur) else { return };
+        let (lo, hi) = if sel.a <= sel.f { (sel.a, sel.f) } else { (sel.f, sel.a) };
+        if key < lo.0 || key > hi.0 { return; }
+        let (a, b) = ((if key == lo.0 { lo.1 } else { 0 }).min(len), (if key == hi.0 { hi.1 } else { len }).min(len));
+        if a >= b { return; }
+        let mut n = 0u32; let _ = lay.HitTestTextRange(a, b - a, ox, oy, None, &mut n); // first call: how many rectangles (one per wrapped line)
+        let mut v = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+        if n == 0 || lay.HitTestTextRange(a, b - a, ox, oy, Some(&mut v), &mut n).is_err() { return; }
+        for k in v.iter().take(n as usize) { self.fill(rect(k.left, k.top, k.left + k.width.max(5.0), k.top + k.height), mix(base, self.th.acc, 0.30)); }
     }
     /// links inside laid-out text (DirectWrite gives one rectangle per wrapped line of the link)
     unsafe fn chat_links(&self, lk: &mut Vec<Hit>, text: &str, lay: &IDWriteTextLayout, ox: f32, oy: f32, cwd: &str, clip: D2D_RECT_F) {
@@ -1335,6 +1561,8 @@ impl Frame<'_> {
         let (th, g) = (self.th, self.g);
         self.line("BOARD", &g.mono_s, rect(18.0, BAR_H + 8.0, 160.0, BAR_H + 24.0), th.dim);
         self.button("＋ 新規", rect(SIDEBAR_W - 86.0, BAR_H + 4.0, SIDEBAR_W - 16.0, BAR_H + 28.0), th.acc, false, Act::New);
+        self.button("＋ 選ぶ", rect(SIDEBAR_W - 178.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0), th.acc, false, Act::AgentMenu); // prod124 / prod127: the door of the model / permission / 司令塔 picker
+        if !th.dot { self.button("司令塔", rect(SIDEBAR_W - 236.0, BAR_H + 4.0, SIDEBAR_W - 184.0, BAR_H + 28.0), th.acc, false, Act::NewOrch); } // prod120 (the dot look has its own door in the list foot)
         if th.dot { self.button("Board中", board_btn(), th.ring, false, Act::BoardToggle); } else { self.button("一覧へ戻る", rect(SIDEBAR_W - 214.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0), th.acc, false, Act::BoardToggle); }
         let ug = usage_gauges(&m.usage);
         if th.dot { self.side_foot(m, &ug, 0.0, 0.0, 1.0, h); } else { self.button("設定", rect(16.0, h - 34.0, 76.0, h - 10.0), th.acc, false, Act::SetOpen); }
@@ -1392,7 +1620,7 @@ impl Frame<'_> {
         let n0 = self.hits.len(); // prod20: overlays own the clicks while open - their hits go to the front (rows, then the panel body, then the click-eater behind)
         self.draw_settings(m, w, h); let n1 = self.hits.len(); self.draw_fontpick(m, w, h); self.draw_keypick(m, w, h); self.hits[n0..].rotate_left(n1 - n0); // the pickers are drawn over the settings, so their hits are tested before the settings rows'
         if m.arch.is_none() { self.draw_model_menu(m, w, h); }
-        self.draw_card_menu(m, w, h); self.draw_ask(m, w, h);
+        self.draw_card_menu(m, w, h); self.draw_agent_menu(m, w, h); self.draw_ask(m, w, h);
         if self.hits.len() > n0 { let ov = self.hits.split_off(n0); self.hits.splice(0..0, ov); }
         if let Some((t, x, y)) = &m.tip { // one line for a button; the usage block's detail is multi-line
             let l = self.g.lay(t, &self.g.ui_s, 620.0); let tw = self.g.width(&l) + 20.0; let th_ = self.g.height(&l) + 10.0;
@@ -1419,7 +1647,7 @@ impl Frame<'_> {
         self.line(&s.name, &g.ui_b, rect(58.0, y + 9.0, SIDEBAR_W - 48.0, y + 29.0), if s.state == "done" { th.dim } else { th.text });
         self.ctx_gauge(m, s.id, rect(58.0, y + 33.0, 58.0 + 120.0, y + 47.0)); // prod33: under the name, not beside it
         let ago = if s.done_at > 0 { let mins = now_ms().saturating_sub(s.done_at) / 60000; Some(if mins < 1 { "たった今".to_string() } else if mins < 60 { format!("{mins}分前") } else if mins < 1440 { format!("{}時間前", mins / 60) } else { format!("{}日前", mins / 1440) }) } else { None };
-        let st = if !s.last_note.is_empty() { s.last_note.chars().take(24).collect::<String>() } else { match (s.state.as_str(), waiting) { ("running", _) => "実行中".to_string(), (_, true) => "判断待ち".to_string(), ("done", _) => match ago { Some(a) => format!("完了 · {a}"), None => "完了".to_string() }, _ => "入力待ち".to_string() } };
+        let st = if s.state == "running" || waiting { String::new() } else { ago.clone().unwrap_or_default() }; // prod134: no state word (the lamp at the left says it; the hover has the note) - only how long ago it finished
         let rx = SIDEBAR_W - 26.0;
         self.line(&st, &g.ui_s, rect(58.0, y + 52.0, if s.resumable { rx - 22.0 } else { rx }, y + 70.0), if waiting { th.text } else if s.unread > 0 { th.text } else { th.dim });
         // prod45: no x on the card (a running session is too easy to end by mistake). The vertical three dots open a menu: 一覧から外す / 終了.
@@ -1432,10 +1660,14 @@ impl Frame<'_> {
     /// archived sessions live INSIDE the list now, opened by the header's box, so no past block sits here),
     /// then the fixed foot - usage gauges (icon + dots) left, the one cat right, settings / scene icons on one row.
     unsafe fn side_foot(&mut self, m: &Model, ug: &[UsageGauge], list_end: f32, vb: f32, smax: f32, h: f32) {
-        let (th, g) = (self.th, self.g);
+        let th = self.th;
         if smax <= 0.0 { // the list does not scroll: the "+" card follows the last row (or the archive section)
             let py = list_end;
-            if py + 44.0 <= vb { self.dotrect(rect(16.0, py, SIDEBAR_W - 16.0, py + 44.0), frame_c(th)); self.px_icon(&IC_ADD, SIDEBAR_W / 2.0, py + 22.0, th.dim); self.hits.push(Hit { r: rect(16.0, py, SIDEBAR_W - 16.0, py + 44.0), a: Act::New }); }
+            if py + 44.0 <= vb { // prod119 / prod120: three doors - the plain + (Claude Code, as before), OpenCode, and the 司令塔 (orchestrator)
+                self.dotrect(rect(16.0, py, 76.0, py + 44.0), frame_c(th)); self.px_icon(&IC_ADD, 46.0, py + 22.0, th.dim); self.hits.push(Hit { r: rect(16.0, py, 76.0, py + 44.0), a: Act::New });
+                for (ic, r2, a) in [(&IC_SLIDERS, rect(82.0, py, 182.0, py + 44.0), Act::AgentMenu), (&IC_ORCH, rect(188.0, py, SIDEBAR_W - 16.0, py + 44.0), Act::NewOrch)] { // prod134: the doors are icons (the hover names them)
+                    self.dotrect(r2, frame_c(th)); self.px_icon(ic, (r2.left + r2.right) / 2.0, py + 22.0, th.dim);
+                    self.hits.push(Hit { r: r2, a }); } }
         }
         let cat_x = SIDEBAR_W - 16.0 - 66.0;
         self.dotrule(16.0, h - 124.0, SIDEBAR_W - 16.0, h - 124.0, th.hair);
@@ -1491,6 +1723,7 @@ impl Frame<'_> {
     }
     unsafe fn ctx_gauge(&mut self, m: &Model, sid: u32, r: D2D_RECT_F) {
         let th = self.th; let e = &m.usage["ctx"][sid.to_string()];
+        if m.sessions.get(&sid).is_some_and(|s| is_cli(&s.agent)) { return; } // prod119: the gauge is Claude Code's own context count; OpenCode has none to show
         let (t, mx) = (e["tokens"].as_u64().unwrap_or(0), e["max"].as_u64().unwrap_or(200_000));
         let cols = ((r.right - r.left - 8.0) / 4.0) as usize; let n = anim::gauge_cols(t, mx, cols);
         self.dotrect(r, if t == 0 { th.dim } else { th.text });
@@ -1535,7 +1768,7 @@ impl Frame<'_> {
         let perm = c["default_permission_mode"].as_str().unwrap_or("default");
         let local_src = c["summary_source"].as_str() == Some("local");
         let fam = |k: &str, d: &str, ev: &str| -> String { if proto::env(ev).is_some() { format!("{}（環境変数で上書き中）", proto::env(ev).unwrap_or_default()) } else { let n = c[k].as_str().unwrap_or(""); if n.is_empty() { format!("{d}（既定）") } else { n.to_string() } } };
-        let vals: [(&str, String); 11] = [
+        let vals: [(&str, String); 12] = [
             ("テーマ", th.name.to_string()),
             ("権限モード（新規セッションの初期値）", perm_label(perm).to_string()),
             ("アニメーション", scene_label(m.scene).to_string()),
@@ -1547,6 +1780,7 @@ impl Frame<'_> {
             ("Board: 右のチャット画面を外側クリックで閉じる", if c["board_outside_close"].as_bool().unwrap_or(true) { "オン（既定）".to_string() } else { "オフ".to_string() }),
             ("画面全体のズーム（Ctrl+ホイールでも変更可）", format!("{}%", m.ui_zoom)),
             ("音声入力のモデル（初回のみダウンロード）", { let k = voice_kind(&m.cfg); if k == hachiware::voice::Kind::Light { format!("{}（{}・既定）", k.label(), k.model_name()) } else { format!("{}（{}）", k.label(), k.model_name()) } }),
+            ("リモートサーバーを自動起動する（スマホ連携）", if c["remote"]["autostart"] == true { "オン（Windows ログオン時にハチワレとサーバーが起動。Tailscale 内のみ）".to_string() } else { "オフ（既定。手動で hachiware-ctl remote on）".to_string() }),
         ];
         for (slot, &i) in rows.iter().enumerate() {
             let (lab, val) = &vals[i];
@@ -1650,6 +1884,30 @@ impl Frame<'_> {
         if m.set.is_none() { self.hits.push(Hit { r: rect(0.0, 0.0, w, h), a: Act::KeyClose }); }
     }
     /// prod45/78: the session card's menu (opened by the dots or a right click): 分岐 (known Claude id) and アーカイブ.
+    /// prod127 / prod130: the "+ 選ぶ" popup - the independent picks (司令塔, permission, model, effort) and 作成. Replaces the old one-tap CLI list.
+    unsafe fn draw_agent_menu(&mut self, m: &Model, w: f32, h: f32) {
+        if !m.agent_menu { return; }
+        let dr = self.hits.iter().filter(|hh| matches!(hh.a, Act::AgentMenu)).max_by(|a, b| a.r.top.total_cmp(&b.r.top)).map(|hh| hh.r) /* the dot look has its door at the list foot, the others in the header */.unwrap_or(rect(SIDEBAR_W - 178.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0));
+        // prod134: icons only - one row of icon cells per axis (the hover names each one); the chosen cell is framed, a disabled axis (non-Claude) is dim and takes no click
+        let (th, _g) = (self.th, self.g); let (mw, cw, rh) = (262.0f32, 40.0f32, 34.0f32); let np = m.np; let cl = np.claude();
+        let ph = 12.0 + rh * 5.0 + 3.0 * 10.0 + 6.0;
+        let x0 = dr.left.min(SIDEBAR_W - 8.0 - mw).max(8.0); let y0 = (if dr.top > h / 2.0 { dr.top - ph - 4.0 } else { dr.bottom + 4.0 }).min(h - ph - 8.0).max(BAR_H + 4.0); // above a door at the list foot, below one in the header
+        let pr = rect(x0, y0, x0 + mw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
+        let mut y = y0 + 6.0;
+        // order as on the phone and web forms: 司令塔 -> 権限 -> モデル -> エフォート, then 作成
+        let cell = |me: &mut Self, x: f32, y: f32, on: bool, enabled: bool, act: Act, draw: &dyn Fn(&mut Self, f32, f32, u32)| {
+            let rr = rect(x, y, x + cw - 4.0, y + rh - 4.0); let c = if !enabled { mix(th.bg, th.text, 0.25) } else if on { th.text } else { th.dim };
+            draw(me, (rr.left + rr.right) / 2.0, (rr.top + rr.bottom) / 2.0, c);
+            if enabled { if on { me.dotrect(rr, th.text); } me.hits.push(Hit { r: rr, a: act }); }
+        };
+        let gx = x0 + 12.0;
+        cell(self, gx, y, np.orch && cl, cl, Act::NewOrchTog, &|me, cx, cy, c| me.px_icon(&IC_ORCH, cx, cy, c)); y += rh + 10.0;
+        for (k, o) in PERM_PICKS.iter().enumerate() { cell(self, gx + cw * k as f32, y, np.perm == k, true, Act::NewPerm(k), &|me, cx, cy, c| me.px_icon(Self::perm_icon(o), cx, cy, c)); } y += rh + 10.0;
+        for (k, (_, ag, md)) in NEW_MODELS.iter().enumerate() { cell(self, gx + cw * k as f32, y, np.mk == k, true, Act::NewMk(k), &|me, cx, cy, c| me.px_icon(Self::model_icon(ag, md), cx, cy, c)); } y += rh + 10.0;
+        for k in 0..=EFFORT_PICKS.len() { cell(self, gx + cw * k as f32, y, np.eff == k, cl, Act::NewEff(k), &|me, cx, cy, c| if k == 0 { me.px_icon(&IC_RING, cx, cy, c) } else { me.effort5(cx, cy, k, c) }); } y += rh + 6.0;
+        let gr = rect(x0 + mw - 12.0 - 56.0, y, x0 + mw - 12.0, y + rh - 4.0); self.button("作成", gr, th.acc, false, Act::NewGo);
+        self.hits.push(Hit { r: pr, a: Act::Nop }); self.hits.push(Hit { r: rect(0.0, 0.0, w, h), a: Act::MenuClose });
+    }
     unsafe fn draw_card_menu(&mut self, m: &Model, w: f32, h: f32) {
         let Some(sid) = m.card_menu else { return }; let Some(s) = m.sessions.get(&sid) else { return };
         let cr = self.hits.iter().find(|hh| matches!(hh.a, Act::Select(i) if i == sid)).map(|hh| hh.r).unwrap_or(rect(0.0, BAR_H + 40.0, SIDEBAR_W, BAR_H + 120.0)); // a card scrolled out of view: the menu still opens (at the top)
@@ -1724,19 +1982,27 @@ impl Frame<'_> {
     unsafe fn draw_band(&mut self, s: &Sess, r: D2D_RECT_F) {
         let (th, g) = (self.th, self.g); let cy = (r.top + r.bottom) / 2.0;
         let pend = pend_start(s);
-        let mt = if th.dot { format!("{}{}", pick_label(&s.model), if pend { " ※" } else { "" }) } else { format!("{}/{}{}", pick_label(&s.model), pick_label(&s.effort), if pend { " ※" } else { "" }) };
+        let mt = if th.dot { String::new() } else if is_cli(&s.agent) { Some(s.model.rsplit('/').next().unwrap_or("")).filter(|x| !x.is_empty()).unwrap_or(&s.agent).to_string() } else if th.dot { format!("{}{}", pick_label(&s.model), if pend { " ※" } else { "" }) } else { format!("{}/{}{}", pick_label(&s.model), pick_label(&s.effort), if pend { " ※" } else { "" }) };
         let mw = g.width(&g.lay(&mt, &g.mono_s, 1000.0));
         let (lab, left_edge);
-        if th.dot { // prod40: two entrances - [chip + model name] opens the model menu; [bars] (filled = the effort) opens the effort menu
+        if th.dot && is_cli(&s.agent) { // prod134: the model is its glyph (the hover names it)
+            lab = rect(r.right - 34.0, r.top, r.right, r.bottom);
+            self.px_icon(Self::model_icon(&s.agent, ""), (lab.left + lab.right) / 2.0, cy, th.dim);
+            left_edge = lab.left;
+        } else if is_cli(&s.agent) { // prod119: the model is fixed by the template; no Claude model / effort menu
+            lab = rect(r.right - mw, r.top, r.right, r.bottom);
+            self.line(&mt, &g.mono_s, rect(lab.left, cy - 8.0, lab.right + 2.0, cy + 8.0), th.dim);
+            left_edge = lab.left;
+        } else if th.dot { // prod40: two entrances - [chip + model name] opens the model menu; [bars] (filled = the effort) opens the effort menu
             let eb = rect(r.right - 34.0, r.top, r.right, r.bottom);
             let level = match s.effort.as_str() { "low" => 1, "medium" => 2, "high" => 3, _ => 0 };
             self.effort_icon((eb.left + eb.right) / 2.0, cy, level);
             self.hits.push(Hit { r: eb, a: Act::EffortMenu(s.id) });
-            lab = rect(eb.left - 8.0 - mw, r.top, eb.left - 4.0, r.bottom);
-            let cb = rect(lab.left - 28.0, r.top, lab.left - 2.0, r.bottom);
-            self.px_icon(&IC_MODEL, (cb.left + cb.right) / 2.0, cy, th.dim);
-            self.line(&mt, &g.mono_s, rect(lab.left, cy - 8.0, lab.right + 2.0, cy + 8.0), th.dim);
-            self.hits.push(Hit { r: rect(cb.left, r.top, lab.right, r.bottom), a: Act::ModelMenu(s.id) });
+            lab = rect(eb.left - 4.0, r.top, eb.left - 4.0, r.bottom);
+            let cb = rect(eb.left - 34.0, r.top, eb.left - 4.0, r.bottom); // prod134: the model is its glyph, no name; a ring dot at its corner = applies from the next start
+            self.px_icon(Self::model_icon(&s.agent, &s.model), (cb.left + cb.right) / 2.0, cy, th.dim);
+            if pend { self.fill(rect(cb.right - 7.0, cy - 11.0, cb.right - 3.0, cy - 7.0), th.ring); }
+            self.hits.push(Hit { r: cb, a: Act::ModelMenu(s.id) });
             left_edge = cb.left;
         } else {
             let bw = 64.0;
@@ -1751,13 +2017,13 @@ impl Frame<'_> {
         let segs: [(Option<&[&str; 7]>, String, Act); 3] = [
             (Some(&IC_FOLDER), short_path(&s.cwd, if th.dot { 16 } else { 20 }), Act::BandCwd(s.id)), // prod32: the band now sits inside the input box (narrower)
             (None, format!("⎇ {}", s.branch), Act::BandBranch(s.id)),
-            (Some(&IC_LOCK), perm_label(&s.perm_mode).to_string(), Act::BandPerm(s.id)),
+            (Some(Self::perm_icon(&s.perm_mode)), if th.dot { String::new() } else { perm_label(&s.perm_mode).to_string() }, Act::BandPerm(s.id)), // prod134: the mode is its icon in the dot look (shield / pen / bolt; the hover names it)
         ];
         for (ic, t, a) in segs {
-            if t.trim().is_empty() || t == "⎇ " { continue; }
+            if (t.trim().is_empty() && !(th.dot && matches!(a, Act::BandPerm(_)))) || t == "⎇ " { continue; }
             let icw = if ic.is_some() && th.dot { 24.0 } else { 0.0 };
             let t = if !th.dot && matches!(a, Act::BandPerm(_)) { format!("◆ 権限:{t}") } else { t };
-            let w = icw + g.width(&g.lay(&t, &g.mono_s, 1000.0));
+            let w = if t.is_empty() { 24.0 } else { icw + g.width(&g.lay(&t, &g.mono_s, 1000.0)) };
             if x + w > right { continue; }
             if th.dot { if let Some(ic) = ic { self.px_icon(ic, x + 10.0, cy, th.dim); } }
             self.line(&t, &g.mono_s, rect(x + icw, cy - 8.0, x + w + 4.0, cy + 8.0), th.dim);
@@ -1862,6 +2128,8 @@ impl Frame<'_> {
         self.fill(rect(0.0, BAR_H + 1.0, SIDEBAR_W, h), th.side);
         self.line(if m.connected { "SESSIONS" } else { "ホスト未接続…" }, &g.mono_s, rect(18.0, BAR_H + 8.0, 160.0, BAR_H + 24.0), if m.connected { th.dim } else { th.bad });
         self.button("＋ 新規", rect(SIDEBAR_W - 86.0, BAR_H + 4.0, SIDEBAR_W - 16.0, BAR_H + 28.0), th.acc, false, Act::New);
+        self.button("＋ 選ぶ", if th.dot { rect(SIDEBAR_W - 178.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0) } else { rect(SIDEBAR_W - 142.0, BAR_H + 4.0, SIDEBAR_W - 90.0, BAR_H + 28.0) }, th.acc, false, Act::AgentMenu); // prod124 / prod127: the door of the model / permission / 司令塔 picker
+        if !th.dot { self.button("司令塔", rect(SIDEBAR_W - 202.0, BAR_H + 4.0, SIDEBAR_W - 146.0, BAR_H + 28.0), th.acc, false, Act::NewOrch); } // prod120 (the dot look has its own door in the list foot)
         if th.dot { // prod36's place, prod39's meaning: the box toggles the archive list INSIDE this pane (closed box = collapsed,
             // lifted lid in emerald = expanded; press again to collapse). The full search screen moved onto the section's own header.
             let open = m.arch_open;
@@ -2106,25 +2374,26 @@ impl Frame<'_> {
         } }
         let (ay0, ay1) = (BAR_H + 62.0, ir.top - 10.0 - qh); // the reading area starts under the bar and the shifted header
         let bw = colw;
-        struct Item { h: f32, lay: Option<IDWriteTextLayout>, lay2: Option<IDWriteTextLayout>, idx: usize }
+        struct Item { h: f32, lay: Option<IDWriteTextLayout>, lay2: Option<IDWriteTextLayout>, idx: usize, md: Option<hachiware::md::Md> }
+        MD_COLS.with(|c| c.set((((bw - 28.0) / g.width(&g.lay("M", &g.mono, 200.0)).max(1.0)) as usize).saturating_sub(1).max(20)));
         let mut items: Vec<Item> = Vec::new();
         for (i, b) in s.blocks.iter().enumerate() {
+            let mut md = None;
             let (l, l2, hh, gap) = match b {
                 Blk::User(t) => { let l = g.lay(t, &g.ui, bw - 56.0); let hh = g.height(&l) + 24.0; (Some(l), None, hh, 22.0) }
-                Blk::Asst(t) => { let l = g.lay(t, &g.ui, bw - 28.0); let hh = g.height(&l) + 22.0; (Some(l), None, hh, 20.0) }
+                Blk::Asst(t) => { let m2 = asst_md(t); let l = g.lay(&m2.text, &g.ui, bw - 28.0); g.md_style(&l, &m2); md = Some(m2); let hh = g.height(&l) + 22.0; (Some(l), None, hh, 20.0) }
                 Blk::Tool { raw, result, open, .. } => { // prod32: the folded row is drawn field by field (no layout needed); only the opened detail needs a layout
-                    if *open { let body: String = format!("{raw}
-── 結果 ──
-{}", result.as_deref().unwrap_or("(実行中…)")); let body: String = body.chars().take(3000).collect(); let l2 = g.lay(&body, &g.mono_s, bw - 56.0); let hh = TOOL_ROW + g.height(&l2) + 12.0; (None, Some(l2), hh, 8.0) }
+                    if *open { let body = tool_body(raw, result.as_deref()); let l2 = g.lay(&body, &g.mono_s, bw - 56.0); let hh = TOOL_ROW + g.height(&l2) + 12.0; (None, Some(l2), hh, 8.0) }
                     else { (None, None, TOOL_ROW, 8.0) }
                 }
-                Blk::Perm { tool, input, rule, .. } => { let l = g.lay(&format!("承認が必要です: {tool}\n{input}{}", rule.as_ref().map(|r| format!("\nルール候補: {r}")).unwrap_or_default()), &g.mono, bw - 36.0); let hh = g.height(&l) + 64.0; (Some(l), None, hh, 18.0) }
+                Blk::Perm { tool, input, rule, .. } => { let l = g.lay(&perm_text(tool, input, rule.as_deref()), &g.mono, bw - 36.0); let hh = g.height(&l) + 64.0; (Some(l), None, hh, 18.0) }
                 Blk::Info(t, _) => { let l = g.lay(t, &g.mono_s, bw); let hh = g.height(&l) + 2.0; (Some(l), None, hh, 14.0) }
             };
-            items.push(Item { h: hh + gap, lay: l, lay2: l2, idx: i });
+            items.push(Item { h: hh + gap, lay: l, lay2: l2, idx: i, md });
         }
         for i in 0..items.len().saturating_sub(1) { if matches!(s.blocks[items[i].idx], Blk::Tool { .. }) && matches!(s.blocks[items[i + 1].idx], Blk::Tool { .. }) { items[i].h -= 8.0; } } // consecutive tool calls form one group
-        let partial = if s.partial.is_empty() { None } else { let l = g.lay(&format!("{}▌", s.partial), &g.ui, bw - 28.0); Some((g.height(&l) + 22.0, l)) };
+        let partial = if s.partial.is_empty() { None } else { let mut m2 = asst_md(&s.partial); let l = g.lay(&format!("{}▌", m2.text), &g.ui, bw - 28.0); g.md_style(&l, &m2); m2.text.push('▌'); Some((g.height(&l) + 22.0, l, m2)) };
+        RUNS.with(|r| { let mut r = r.borrow_mut(); r.0.clear(); r.1 = Some((cx0, ay0, cx1, ay1)); }); // prod105: the runs of THIS frame (a stale list from an overlay screen can never be hit)
         let total: f32 = items.iter().map(|i| i.h).sum::<f32>() + partial.as_ref().map(|p| p.0 + 20.0).unwrap_or(0.0) + 10.0;
         let view = ay1 - ay0;
         let max_scroll = (total - view).max(0.0);
@@ -2135,9 +2404,11 @@ impl Frame<'_> {
             if y + it.h >= ay0 && y <= ay1 {
                 let x = colx; let l = it.lay.as_ref();
                 match &s.blocks[it.idx] {
-                    Blk::User(_) => { let l = l.unwrap(); let r = rect(x, y, x + bw, y + it.h - 22.0); self.panel(r, th.panel, None); self.line("❯", &g.mono, rect(r.left + 14.0, r.top + 10.0, r.left + 30.0, r.top + 30.0), th.acc); self.text(l, r.left + 38.0, r.top + 10.0, th.text);
+                    Blk::User(_) => { let l = l.unwrap(); let r = rect(x, y, x + bw, y + it.h - 22.0); self.panel(r, th.panel, None); self.line("❯", &g.mono, rect(r.left + 14.0, r.top + 10.0, r.left + 30.0, r.top + 30.0), th.acc);
+                        if let Blk::User(t) = &s.blocks[it.idx] { self.sel_run(m, it.idx, t, l, r.left + 38.0, r.top + 10.0, th.panel); }
+                        self.text(l, r.left + 38.0, r.top + 10.0, th.text);
                         if let Blk::User(t) = &s.blocks[it.idx] { self.chat_links(&mut lk, t, l, r.left + 38.0, r.top + 10.0, &s.cwd, rect(cx0, ay0, cx1, ay1)); } }
-                    Blk::Asst(_) => { let l = l.unwrap(); self.line(if th.look == Look::Gilt { "◆ claude" } else { "claude" }, &g.mono_s, rect(x, y, x + 200.0, y + 14.0), th.acc); self.text(l, x, y + 16.0, th.soft); if let Blk::Asst(t) = &s.blocks[it.idx] { self.chat_links(&mut lk, t, l, x, y + 16.0, &s.cwd, rect(cx0, ay0, cx1, ay1)); } }
+                    Blk::Asst(_) => { let l = l.unwrap(); let md = it.md.as_ref().unwrap(); self.line(who_label(th, &s.agent), &g.mono_s, rect(x, y, x + 200.0, y + 14.0), th.acc); self.md_bg(md, l, x, y + 16.0, bw - 28.0); self.sel_run(m, it.idx, &md.text, l, x, y + 16.0, th.bg); self.text(l, x, y + 16.0, th.soft); self.md_copy_buttons(m, s.id, it.idx, md, l, x, y + 16.0, x + bw - 28.0, y + it.h - 2.0, rect(cx0, ay0, cx1, ay1)); self.chat_links(&mut lk, &md.text, l, x, y + 16.0, &s.cwd, rect(cx0, ay0, cx1, ay1)); }
                     Blk::Tool { name, input, raw, result, open, .. } => {
                         let prev_tool = i_prev_tool(&s.blocks, it.idx); let next_tool = matches!(s.blocks.get(it.idx + 1), Some(Blk::Tool { .. }));
                         if !prev_tool { // group frame: from this row to the last consecutive tool row (dotted, hair colour; never filled)
@@ -2152,15 +2423,14 @@ impl Frame<'_> {
                         let sx = x + 184.0; let ex = x + bw - 44.0;
                         self.line(input, &g.ui_s, rect(sx, cy - 8.0, ex, cy + 8.0), th.dim);
                         self.px_icon(if *open { &IC_DOWN } else { &IC_NEXT }, x + bw - 22.0, cy, th.dim);
-                        if *open { if let Some(l2) = &it.lay2 { self.dotrule(x + 12.0, y + TOOL_ROW, x + bw - 12.0, y + TOOL_ROW, th.hair); self.text(l2, x + 28.0, y + TOOL_ROW + 8.0, th.soft);
-                            let body: String = format!("{raw}
-── 結果 ──
-{}", result.as_deref().unwrap_or("(実行中…)")).chars().take(3000).collect(); self.chat_links(&mut lk, &body, l2, x + 28.0, y + TOOL_ROW + 8.0, &s.cwd, rect(cx0, ay0, cx1, ay1)); } }
+                        if *open { if let Some(l2) = &it.lay2 { self.dotrule(x + 12.0, y + TOOL_ROW, x + bw - 12.0, y + TOOL_ROW, th.hair);
+                            let body = tool_body(raw, result.as_deref()); self.sel_run(m, it.idx, &body, l2, x + 28.0, y + TOOL_ROW + 8.0, th.bg); self.text(l2, x + 28.0, y + TOOL_ROW + 8.0, th.soft); self.chat_links(&mut lk, &body, l2, x + 28.0, y + TOOL_ROW + 8.0, &s.cwd, rect(cx0, ay0, cx1, ay1)); } }
                         self.hits.push(Hit { r: rect(x, y, x + bw, y + TOOL_ROW), a: Act::Tool(s.id, it.idx) });
                     }
-                    Blk::Perm { rid, answered, rule, always, .. } => { let l = l.unwrap();
+                    Blk::Perm { rid, answered, rule, always, tool, input, .. } => { let l = l.unwrap();
                         let r = rect(x, y, x + bw, y + it.h - 18.0); self.panel(r, th.panel, Some(th.wait));
                         if th.look == Look::Current { self.fill(rect(r.left, r.top + 8.0, r.left + 3.0, r.bottom - 8.0), th.wait); }
+                        self.sel_run(m, it.idx, &perm_text(tool, input, rule.as_deref()), l, x + 18.0, y + 10.0, th.panel);
                         self.text(l, x + 18.0, y + 10.0, th.text);
                         let by = r.bottom - 38.0;
                         match answered {
@@ -2172,12 +2442,12 @@ impl Frame<'_> {
                             Some(a) => self.line(if *a { if *always { "✔ 許可しました（今後も）" } else { "✔ 許可しました" } } else { "✖ 拒否しました" }, &g.ui_s, rect(x + 18.0, by + 6.0, x + 260.0, by + 26.0), if *a { th.ok } else { th.bad }),
                         }
                     }
-                    Blk::Info(_, err) => { let l = l.unwrap(); self.line("·", &g.mono_s, rect(x, y, x + 10.0, y + 14.0), th.dim); self.text(l, x + 12.0, y, if *err { th.bad } else { th.dim }); }
+                    Blk::Info(_, err) => { let l = l.unwrap(); self.line("·", &g.mono_s, rect(x, y, x + 10.0, y + 14.0), th.dim); if let Blk::Info(t, _) = &s.blocks[it.idx] { self.sel_run(m, it.idx, t, l, x + 12.0, y, th.bg); } self.text(l, x + 12.0, y, if *err { th.bad } else { th.dim }); }
                 }
             }
             y += it.h;
         }
-        if let Some((_, l)) = &partial { self.line(if th.look == Look::Gilt { "◆ claude" } else { "claude" }, &g.mono_s, rect(colx, y, colx + 200.0, y + 14.0), th.acc); self.text(l, colx, y + 16.0, th.soft); }
+        if let Some((ph, l, pm)) = &partial { self.line(who_label(th, &s.agent), &g.mono_s, rect(colx, y, colx + 200.0, y + 14.0), th.acc); self.md_bg(pm, l, colx, y + 16.0, bw - 28.0); self.sel_run(m, s.blocks.len(), &pm.text, l, colx, y + 16.0, th.bg); self.text(l, colx, y + 16.0, th.soft); self.md_copy_buttons(m, s.id, s.blocks.len(), pm, l, colx, y + 16.0, colx + bw - 28.0, y + ph + 18.0, rect(cx0, ay0, cx1, ay1)); }
         self.rt.PopAxisAlignedClip();
         if let Some(p) = s.ed.pick.as_ref().filter(|p| !p.shown.is_empty()) { // prod98 / prod99: the @ / $ / / candidate list. Painted AFTER the chat blocks (they are drawn later in this function and used to cover it)
             let total = p.shown.len(); let n = total.min(6);
@@ -2484,6 +2754,7 @@ fn chat_char(m: &mut Model, c: char) -> bool {
         if e == c { return true; }
     }
     if m.focus != Focus::Chat { return false; }
+    if !c.is_control() { m.sel = None; } // prod105: typing ends the selection (a control char such as the Ctrl+C one must not)
     let Some(sid) = m.cur else { return false };
     let (burst, single) = (m.ime_burst > 0, m.ime_single);
     m.ime_burst = m.ime_burst.saturating_sub(1); m.ime_single = false;
@@ -2601,7 +2872,8 @@ fn eat_for(key: keys::Key) -> Option<char> {
 }
 /// prod97: the KEYDOWN stage of one chat-box press, in the window's order. Returns Some(kill text) when
 /// the key was consumed (None inside = nothing for the clipboard), None when nothing claimed it.
-fn chat_key_down(m: &mut Model, key: keys::Key) -> Option<Option<String>> {
+fn chat_key_down(m: &mut Model, key: keys::Key) -> Option<Option<String>> { let r = chat_key_down_inner(m, key); if r.is_some() { m.sel = None; } r } // prod105: a key the box handled ends the selection
+fn chat_key_down_inner(m: &mut Model, key: keys::Key) -> Option<Option<String>> {
     let vk = VIRTUAL_KEY(key.vk);
     m.eat_char = None; // a new press invalidates the previous expectation
     if vk.0 != 0xE5 { m.ime_burst = 0; m.ime_single = false; } // prod99: a real key ends whatever the IME was committing
@@ -2661,12 +2933,14 @@ fn dump_state(m: &Model, step: &str) {
         e.text.replace('\n', "\\n"), e.caret_utf16(), e.caret, e.hp, e.hist.len(), e.status().unwrap_or_default().replace('\n', " "));
 }
 /// prod95: Ctrl+C / Ctrl+X have no selection to work on, so they act on the whole box (X is one undo step).
-unsafe fn chat_copy(app: &mut App, h: HWND, cut: bool) -> bool {
-    let Some(sid) = app.m.cur else { return false };
-    let Some(s) = app.m.sessions.get_mut(&sid) else { return false };
+/// prod105: Ctrl+C copies the selected conversation text when there is some; with no selection (and for Ctrl+X) it is the box, as before.
+unsafe fn chat_copy(m: &mut Model, h: HWND, cut: bool) -> bool {
+    if !cut { if let Some(t) = sel_copy_text(m) { set_clipboard(h, &t); m.dirty = true; return true; } }
+    let Some(sid) = m.cur else { return false };
+    let Some(s) = m.sessions.get_mut(&sid) else { return false };
     let t = if cut { s.ed.cut_all() } else { (!s.ed.text.is_empty()).then(|| s.ed.text.clone()) };
     if let Some(t) = t.filter(|t| !t.is_empty()) { set_clipboard(h, &t); }
-    app.m.dirty = true; true
+    m.dirty = true; true
 }
 /// prod95: the keybinding list is waiting for a key. Returns true when the press belongs to recording (the caller
 /// must not run any shortcut). Esc cancels; modifiers alone wait for the real key; a recorded key is saved at once.
@@ -2762,6 +3036,7 @@ fn opt_list(m: &Model, row: usize, th_name: &str) -> (&'static str, Vec<(String,
         5 => ("要約・タイトルを作るAI", vec![("Claude".into(), "claude".into()), ("ローカルLLM".into(), "local".into())], if c["summary_source"].as_str() == Some("local") { "local" } else { "claude" }.to_string()),
         9 => ("画面全体のズーム", ZOOM_STEPS.iter().map(|z| (format!("{z}%"), z.to_string())).collect(), m.ui_zoom.to_string()), // prod71: the same ladder Ctrl+wheel walks; nothing else on this screen changes
         10 => ("音声入力のモデル", [hachiware::voice::Kind::Light, hachiware::voice::Kind::High].iter().map(|k| (k.label().to_string(), k.id().to_string())).collect(), voice_kind(c).id().to_string()), // prod80: 軽量 / 高精度, the same list picker as every other choice row
+        11 => ("リモートサーバーを自動起動する", vec![("オフ".into(), "false".into()), ("オン".into(), "true".into())], (c["remote"]["autostart"] == true).to_string()), // prod115
         _ => ("Board: 右のチャット画面を外側クリックで閉じる", vec![("オフ".into(), "false".into()), ("オン".into(), "true".into())], c["board_outside_close"].as_bool().unwrap_or(true).to_string()),
     }
 }
@@ -2775,6 +3050,7 @@ unsafe fn apply_opt(app: &mut App, h: HWND, row: usize, id: &str) {
         // prod71: whole-UI zoom. Applies right away (redraw now, the next frame scales) and saves the chosen step.
         9 => { app.m.ui_zoom = id.parse().unwrap_or(100); req_bg(json!({"cmd":"config_set","ui_zoom":app.m.ui_zoom})); if !h.0.is_null() { let _ = InvalidateRect(Some(h), None, false); } }
         10 => { req_bg(json!({"cmd":"config_set","voice_model":id})); req_bg_reply(json!({"cmd":"config_get"})); } // prod80: the next recording uses it; a model that is not on disk is asked for at the mic button
+        11 => { req_bg(json!({"cmd":"remote_autostart","enabled":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); } // prod115: the host registers / removes the Windows logon entry
         _ => { req_bg(json!({"cmd":"config_set","board_outside_close":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); }
     }
 }
@@ -2793,7 +3069,7 @@ unsafe fn settings_row(app: &mut App, _h: HWND, i: usize) { // prod71: no row ne
     app.m.fontpick = None; app.m.optpick = None; app.m.keypick = None; app.m.key_rec = false; // prod69 / prod95: picking another row swaps the list beside the panel
     match i {
         6 | 7 => { if app.m.fonts.is_empty() { app.m.fonts = list_fonts(&app.g.dw); } app.m.fontpick = Some((i == 7, 0)); app.m.dirty = true; }
-        0 | 1 | 2 | 5 | 8 | 9 | 10 => { app.m.optpick = Some(i); } // prod68: a list, not a cycle (prod71 adds the zoom row)
+        0 | 1 | 2 | 5 | 8 | 9 | 10 | 11 => { app.m.optpick = Some(i); } // prod68: a list, not a cycle (prod71 adds the zoom row)
         3 | 4 => { let cur = if i == 3 { jstr(&app.m.cfg["title_llm"]["url"]) } else { jstr(&app.m.cfg["default_cwd"]) }; app.m.set = Some(SetUi { edit: Some(i), buf: cur }); }
         _ => {}
     }
@@ -2825,6 +3101,14 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
         Act::BoardDone(id) => { if app.m.cur == Some(id) { app.m.board_drawer = false; } app.m.dirty = true; req_bg(json!({"cmd":"_board_done","sid":id})); }
         // new session: default folder + default template (3.7 / 3.23). The reply arrives as a "select" event.
         Act::New => req_bg_reply(json!({"cmd":"new"})),
+        Act::NewOrch => req_bg_reply(json!({"cmd":"new","agent":"orchestrator"})), // prod120
+        Act::AgentMenu => { if !app.m.agent_menu { app.m.np = NewPick { perm: app.m.cfg["default_permission_mode"].as_str().and_then(|m| PERM_PICKS.iter().position(|p| *p == m)).unwrap_or(0), ..Default::default() }; } app.m.agent_menu = !app.m.agent_menu; app.m.card_menu = None; app.m.menu = None; app.m.set = None; app.m.panel = false; app.m.dirty = true; }
+        // prod127: model / permission / 司令塔 / 慎重 are separate picks; the popup stays open while they are chosen and 作成 sends them all at once
+        Act::NewMk(i) => { app.m.np.mk = i; if !app.m.np.claude() { app.m.np.orch = false; app.m.np.eff = 0; } app.m.dirty = true; }
+        Act::NewPerm(i) => { app.m.np.perm = i; app.m.dirty = true; }
+        Act::NewOrchTog => { if app.m.np.claude() { app.m.np.orch = !app.m.np.orch; } app.m.dirty = true; }
+        Act::NewEff(i) => { if app.m.np.claude() { app.m.np.eff = i.min(EFFORT_PICKS.len()); } app.m.dirty = true; }
+        Act::NewGo => { app.m.agent_menu = false; app.m.dirty = true; req_bg_reply(app.m.np.request(&ui_token())) }
         // prod39: the box in the session list header expands / collapses the archive list INSIDE the pane; the full
         // screen (search + detail) is opened by the magnifier on that section's header (ArchSearch).
         Act::ArchOpen => { app.m.arch_open = true; req_bg(json!({"cmd":"archive","q":"","limit":0,"gen":0})); app.m.dirty = true; }
@@ -2848,7 +3132,7 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
         Act::KeyClose => { app.m.keypick = None; app.m.key_rec = false; app.m.dirty = true; }
         Act::EffortMenu(sid) => { app.m.menu = if app.m.menu == Some(sid) && app.m.menu_eff { None } else { Some(sid) }; app.m.menu_perm = false; app.m.menu_eff = true; app.m.set = None; app.m.panel = false; app.m.dirty = true; }
         Act::ModelMenu(sid) => { app.m.menu = if app.m.menu == Some(sid) && !app.m.menu_perm && !app.m.menu_eff { None } else { Some(sid) }; app.m.menu_perm = false; app.m.menu_eff = false; app.m.set = None; app.m.panel = false; app.m.dirty = true; }
-        Act::MenuClose => { app.m.menu = None; app.m.card_menu = None; app.m.dirty = true; }
+        Act::MenuClose => { app.m.menu = None; app.m.card_menu = None; app.m.agent_menu = false; app.m.dirty = true; }
         Act::CardMenu(id) => { app.m.card_menu = if app.m.card_menu == Some(id) { None } else { Some(id) }; app.m.menu = None; app.m.set = None; app.m.panel = false; app.m.dirty = true; } // prod45
         Act::FontClose => { app.m.fontpick = None; app.m.optpick = None; app.m.dirty = true; }
         Act::PickFont(i) if app.m.optpick.is_some() => { let row = app.m.optpick.take().unwrap_or(0); let (_, opts, _) = opt_list(&app.m, row, app.theme.name); if let Some((_, id)) = opts.get(i) { apply_opt(app, hwnd, row, id); } app.m.dirty = true; } // prod68
@@ -2878,6 +3162,7 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
         Act::BlockNext(t) => if let Some(x) = app.m.terms.get_mut(&t) { block_step(x, 1); app.m.focus = Focus::Term(t); },
         Act::BlockLive(t) => if let Some(x) = app.m.terms.get_mut(&t) { x.view = None; },
         Act::BlockCopy(t) => if let Some(b) = app.m.terms.get(&t).and_then(|x| x.view.and_then(|i| x.blocks.get(i))) { set_clipboard(hwnd, &format!("{}\n{}", b.cmd, b.output)); },
+        Act::MdCopy(sid, key, i) => if let Some(t) = app.m.sessions.get(&sid).and_then(|s| fence_text(s, key, i)) { set_clipboard(hwnd, &t); app.m.md_copy = Some((sid, key, i)); app.m.dirty = true; }, // prod116: the code alone, never the ``` or the language
         Act::OpenTerm => if let Some(sid) = app.m.cur { req_bg(json!({"cmd":"term_open","sid":sid,"cols":80,"rows":24})); },
         Act::Tool(sid, i) => if let Some(Blk::Tool { open, .. }) = app.m.sessions.get_mut(&sid).and_then(|s| s.blocks.get_mut(i)) { *open = !*open; },
         Act::Answer(sid, rid, allow) => req_bg(json!({"cmd":"answer","sid":sid,"request_id":rid,"allow":allow,"input":{}})),
@@ -3090,6 +3375,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             app.m.dirty = false; let _ = ValidateRect(Some(h), None); LRESULT(0)
         }
         WM_LBUTTONUP => { // prod51: drop the divider; remember the share the way the layout really applied it
+            if app.m.sel.map_or(false, |s| s.down) { sel_up(&mut app.m); let _ = ReleaseCapture(); return LRESULT(0); } // prod105: the selection is final
             if app.m.dragging {
                 app.m.dragging = false; let _ = ReleaseCapture(); let mut rc = RECT::default(); let _ = GetClientRect(h, &mut rc); let w = (rc.right - rc.left) as f32 / app.m.z(); // prod71: term_ratio is measured in LOGICAL px like the drag itself
                 let eff = term_width(w, term_ratio(&app.m)) / (w - SIDEBAR_W).max(1.0); app.m.cfg["term_ratio"] = json!(eff);
@@ -3108,7 +3394,11 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let (x, y) = ((lp.0 & 0xffff) as i16 as f32, (lp.0 >> 16 & 0xffff) as i16 as f32);
             let (x, y) = (x / app.m.z(), y / app.m.z()); // prod71: hits are recorded in LOGICAL points (the frame is drawn scaled); at 100% the divided values are byte-identical
             if matches!(click_at(&app.hits, app.m.picking(), x, y), Some(Act::Divider)) { app.m.dragging = true; let _ = SetCapture(h); app.m.dirty = true; return LRESULT(0); } // prod51: start dragging the chat | terminal divider
-            if let Some(a) = click_at(&app.hits, app.m.picking(), x, y) { do_act(app, h, a); }
+            // prod105: text is no hit region (buttons, links and tool rows are), so a press that lands on no action - or on the board's Nop shield - starts a selection
+            match click_at(&app.hits, app.m.picking(), x, y) {
+                Some(a) if !matches!(a, Act::Nop) => { app.m.sel = None; app.m.dirty = true; do_act(app, h, a); }
+                _ => { if sel_down(&mut app.m, x, y) { let _ = SetCapture(h); } else { app.m.dirty = true; } }
+            }
             LRESULT(0)
         }
         WM_MOUSEHWHEEL => { // prod73: tilt = the same Board scroll as the vertical wheel (same place, same step, same logical-px handling)
@@ -3146,7 +3436,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // the Esc that cancels a recording cannot also close the list on the WM_CHAR that follows it).
             if app.m.keypick.is_some() { return LRESULT(0); }
             if app.m.set.is_some() { settings_char(app, h, c); app.m.dirty = true; return LRESULT(0); } // prod20: the settings screen owns the keyboard while open
-            if c == '\u{1b}' && app.m.card_menu.is_some() { app.m.card_menu = None; app.m.dirty = true; return LRESULT(0); }
+            if c == '\u{1b}' && (app.m.card_menu.is_some() || app.m.agent_menu) { app.m.card_menu = None; app.m.agent_menu = false; app.m.dirty = true; return LRESULT(0); }
             if c == '\u{1b}' && app.m.picking() { app.m.fontpick = None; app.m.optpick = None; app.m.dirty = true; return LRESULT(0); }
             if c == '\u{1b}' && app.m.menu.is_some() { app.m.menu = None; app.m.dirty = true; return LRESULT(0); }
             if c == '\u{1b}' && board_esc(&mut app.m) { return LRESULT(0); } // prod59: Esc always closes the drawer
@@ -3182,7 +3472,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if chat_ready(&app.m) {
                 if ctrl && !alt && (vk == VIRTUAL_KEY(b'C' as u16) || vk == VIRTUAL_KEY(b'X' as u16)) {
                     app.m.eat_char = key_char(vk, ctrl, alt, shift);
-                    chat_copy(app, h, vk == VIRTUAL_KEY(b'X' as u16)); return LRESULT(0);
+                    chat_copy(&mut app.m, h, vk == VIRTUAL_KEY(b'X' as u16)); return LRESULT(0);
                 }
             }
             if ctrl && shift_down() && vk == VIRTUAL_KEY(b'T' as u16) { // prod68: opens the theme list (no cycling)
@@ -3283,6 +3573,8 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_MOUSEMOVE => { // ask for ONE leave notification per entry so a hover plate can never stick behind the pointer
             let (mx, my) = ((lp.0 & 0xffff) as i16 as f32, (lp.0 >> 16 & 0xffff) as i16 as f32);
             let z = app.m.z(); let (mx, my) = (mx / z, my / z); // prod71: hover/hits/rail all live in LOGICAL points; ÷1.0 at 100% changes nothing
+            if app.m.sel.map_or(false, |s| s.down) { // prod105: the far end of the selection follows the pointer; a lost button (alt-tab) ends it
+                if wp.0 & 1 == 0 { sel_up(&mut app.m); let _ = ReleaseCapture(); } else { sel_move(&mut app.m, mx, my); return LRESULT(0); } }
             if app.m.dragging { let mut rc = RECT::default(); let _ = GetClientRect(h, &mut rc); app.m.cfg["term_ratio"] = json!(ratio_for_x(mx, (rc.right - rc.left) as f32 / z)); app.m.dirty = true; return LRESULT(0); } // prod51: follows the pointer while dragging
             { let over = matches!(hit_at(&app.hits, mx, my), Some(Act::Divider)); if over != app.m.over_div { app.m.over_div = over; app.m.dirty = true; } }
             let act = hit_at(&app.hits, mx, my);
@@ -3448,6 +3740,9 @@ unsafe fn png_mode(args: &[String]) {
     if args.iter().any(|a| a == "--dump-zoom") { println!("zoom {} x{}", m.ui_zoom, m.z()); }
     if args.iter().any(|a| a == "--fontpick") { m.fonts = list_fonts(&G::new().dw); m.fontpick = Some((args.iter().any(|a| a == "--mono"), 0)); } // prod32: the font picker open (evidence + hit test)
     if let Some(r) = get("--term-ratio").and_then(|s| s.parse::<f64>().ok()) { m.cfg["term_ratio"] = json!(r); } // prod51: the divider at another share (evidence + hit test)
+    // prod127 / prod130: --np mk,perm,orch,effort presets the popup's picks (indexes into NEW_MODELS / PERM_PICKS; orch 0|1; effort 0 = default, 1..5 = low..max) so a test can click 作成 on any combination
+    if let Some(v) = args.iter().position(|a| a == "--np").and_then(|i| args.get(i + 1)) { let p: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect(); if p.len() == 4 { m.np = NewPick { mk: p[0].min(NEW_MODELS.len() - 1), perm: p[1].min(PERM_PICKS.len() - 1), orch: p[2] == 1, eff: p[3].min(EFFORT_PICKS.len()) }; } }
+    if args.iter().any(|a| a == "--agent-menu") { m.agent_menu = true; } // prod124 / prod127: the "＋ 選ぶ" popup open (evidence + hit test)
     if let Some(n) = get("--card-menu").and_then(|s| s.parse::<u32>().ok()) { m.card_menu = Some(n); } // prod45: the card menu open (evidence + hit test)
     // prod59 Board drivers: --board turns the mode on, --board-open SID opens that card's drawer (the BoardPick change), --board-wheel N is N wheel notches over the lanes, --board-scroll N is an absolute px offset
     if args.iter().any(|a| a == "--board") { m.board = true; }
@@ -3487,7 +3782,7 @@ unsafe fn png_mode(args: &[String]) {
     if let Some(h) = get("--history") { if let Some(s) = m.cur.and_then(|c| m.sessions.get_mut(&c)) {
         s.ed.set_history(if h.is_empty() { Vec::new() } else { h.split('|').map(|x| x.replace("\\n", "\n")).collect() }); } }
     ensure_hist(&mut m);
-    if let Some(seq) = get("--keys") {
+    let run_keys = |mut m: &mut Model, seq: &str| { // prod105: a closure so --keys-after-drag runs the very same steps
         let trace = args.iter().any(|a| a == "--trace-keys");
         let trace_state = args.iter().any(|a| a == "--trace-state");
         for seg in seq.split(';') { let seg = seg.trim(); if seg.is_empty() { continue; }
@@ -3500,7 +3795,7 @@ unsafe fn png_mode(args: &[String]) {
             else if seg == "Ctrl+C" || seg == "Ctrl+X" || seg == "Ctrl+V" { // the window's own keep-Windows-meaning trio
                 if let Some(s) = m.cur.and_then(|c| m.sessions.get_mut(&c)) {
                     if seg == "Ctrl+V" { if let Some(t) = unsafe { clipboard_text(HWND(null_mut())) } { s.ed.insert_str(&t.replace("\r\n", "\n")); } }
-                    else { let t = if seg == "Ctrl+X" { s.ed.cut_all() } else { (!s.ed.is_empty()).then(|| s.ed.text.clone()) }; if let Some(t) = t.filter(|t| !t.is_empty()) { set_clipboard(HWND(null_mut()), &t); } } } }
+                    else { chat_copy(m, HWND(null_mut()), seg == "Ctrl+X"); } } }
             else if let Some(k) = keys::Key::parse(seg.strip_prefix("key:").unwrap_or(seg)) { // key:Enter = the real Enter KEYDOWN (a bare `Enter` stays the old newline character)
                 // prod97: the window's own two stages — KEYDOWN (panels, then the config lookup) and the
                 // WM_CHAR that follows it — so a key it consumed cannot leave its character behind.
@@ -3511,7 +3806,8 @@ unsafe fn png_mode(args: &[String]) {
             if trace { if let Some(s) = m.cur.and_then(|c| m.sessions.get(&c)) { println!("step {seg} text={} caret={}", s.ed.text.replace('\n', "\\n"), s.ed.caret_utf16()); } }
             if trace_state { dump_state(&m, seg); }
         }
-    }
+    };
+    if let Some(seq) = get("--keys") { run_keys(&mut m, &seq); }
     if args.iter().any(|a| a == "--dump-keys") { if let Some(s) = m.cur.and_then(|c| m.sessions.get(&c)) {
         let ch: Vec<&str> = keys::SPECS.iter().filter(|sp| keys::is_changed(&m.cfg, sp.id)).map(|sp| sp.id).collect();
         println!("keys text={} caret={} cbytes={} keybinds={} changed={} conflicts={}", s.ed.text.replace('\n', "\\n"), s.ed.caret_utf16(), s.ed.caret, m.cfg["keybinds"], ch.len(), keys::conflicts(&m.cfg).len()); } }
@@ -3540,7 +3836,8 @@ unsafe fn png_mode(args: &[String]) {
     let bmp = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap();
     let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, ..Default::default() };
     let rt: ID2D1RenderTarget = g.d2d.CreateWicBitmapRenderTarget(&bmp, &props).unwrap().cast().unwrap();
-    let th = theme(&get("--theme").unwrap_or_else(|| cfg_theme.clone()));
+    let mut th = theme(&get("--theme").unwrap_or_else(|| cfg_theme.clone()));
+    if args.iter().any(|a| a == "--flat") { th.dot = false; } // prod125: every shipped theme is dot, so the plain (non-dot) look is only reachable for evidence shots
     let br = rt.CreateSolidColorBrush(&rgb(th.text), None).unwrap();
     // --hover min|max|close paints a pressed-looking plate on that cell, and --zoomed marks the maximized
     // state, so offscreen samples can show hover/press/maximize without a desktop. Neither changes geometry
@@ -3567,6 +3864,20 @@ unsafe fn png_mode(args: &[String]) {
     let (s, zm) = (m.z(), zoom_mtx(m.z())); // prod71: the same whole-UI scale the window applies at paint
     rt.BeginDraw(); if s != 1.0 { rt.SetTransform(&zm); } f.draw(&m, w as f32 / s, h as f32 / s); rt.EndDraw(None, None).unwrap();
     println!("frame: {} us, {} sessions, {} terms, {} hit regions", t1.elapsed().as_micros(), m.sessions.len(), m.terms.len(), f.hits.len());
+    // prod105 offscreen driver: --drag x1,y1,x2,y2 presses at (x1,y1), moves to (x2,y2) and releases through the window's own
+    // sel_down / sel_move / sel_up on the runs of the frame just drawn (--scroll N scrolls first); --keys-after-drag "..." then runs
+    // the usual --keys steps (Ctrl+C, type:..); the frame is drawn again so the PNG shows the highlight. --dump-runs lists the runs (where to aim).
+    if args.iter().any(|a| a == "--dump-runs") { RUNS.with(|r| for t in r.borrow().0.iter() { println!("run key={} x={:.0} y={:.0} h={:.0} len={}", t.key, t.ox, t.oy, t.h, t.len); }); }
+    if let Some(v) = get("--drag").map(|t| t.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect::<Vec<_>>()).filter(|v| v.len() == 4) {
+        let started = sel_down(&mut m, v[0], v[1]); sel_move(&mut m, v[2], v[3]); sel_up(&mut m);
+        println!("drag started={started} sel={}", m.sel.map(|s| format!("{:?}->{:?}", s.a, s.f)).unwrap_or("none".into()));
+        if let Some(seq) = get("--keys-after-drag") { run_keys(&mut m, &seq); }
+        println!("drag-text={}", sel_copy_text(&m).unwrap_or_default().replace('\n', "\\n"));
+        println!("drag-clip={}", unsafe { clipboard_text(HWND(null_mut())) }.unwrap_or_default().replace('\n', "\\n"));
+        f.hits.clear(); f.rail = None;
+        let (s, zm) = (m.z(), zoom_mtx(m.z()));
+        rt.BeginDraw(); if s != 1.0 { rt.SetTransform(&zm); } f.draw(&m, w as f32 / s, h as f32 / s); rt.EndDraw(None, None).unwrap();
+    }
     // --dump-block: the command blocks the UI holds and which one is shown (3.17), for E2E; printed again after --click
     let dump_block = |m: &Model| for (tid, t) in &m.terms { println!("blocks tid={tid} count={} view={}", t.blocks.len(), t.view.map(|i| (i + 1).to_string()).unwrap_or("live".into()));
         if let Some(b) = t.view.and_then(|i| t.blocks.get(i)) { println!("block-view tid={tid} n={} exit={:?} cmd={} | {}", b.n, b.exit, b.cmd, b.output.lines().next().unwrap_or("")); } };
@@ -3651,6 +3962,7 @@ unsafe fn png_mode(args: &[String]) {
                 do_act(&mut app, HWND(std::ptr::null_mut()), a);
                 if args.iter().any(|a| a == "--dump-state") { dump_state(&app.m, "click"); } // prod96: what the click's action left behind
                 if args.iter().any(|a| a == "--dump-p20") { let s = app.m.cur.and_then(|c| app.m.sessions.get(&c)); println!("after click: set={} edit={:?} menu={} model={} effort={} optpick={:?}", app.m.set.is_some(), app.m.set.as_ref().and_then(|s| s.edit), app.m.menu.is_some(), s.map(|s| s.model.as_str()).unwrap_or("-"), s.map(|s| s.effort.as_str()).unwrap_or("-"), app.m.optpick); }
+                if args.iter().any(|a| a == "--dump-clip") { println!("after click: clip={}", unsafe { clipboard_text(HWND(std::ptr::null_mut())) }.unwrap_or_default().replace('\n', "\\n")); } // prod116: what a code-block copy put there
                 if args.iter().any(|a| a == "--dump-mic") { println!("after click: mic={:?} ask={} copied={} clip={} notice={} input={}", app.m.mic, app.m.ask_fetch, app.m.copied == app.m.notice && !app.m.notice.is_empty(), unsafe { clipboard_text(HWND(std::ptr::null_mut())) }.unwrap_or_default().replace('\n', "|"), app.m.notice, app.m.cur.and_then(|c| app.m.sessions.get(&c)).map(|s| s.ed.text.as_str()).unwrap_or("")); } // prod60
                 if args.iter().any(|a| a == "--dump-block") { println!("after click:"); dump_block(&app.m); }
                 if args.iter().any(|a| a == "--dump-scroll") { println!("after click: scroll {} panel={} scene={}", app.m.cur.and_then(|c| app.m.sessions.get(&c)).map(|s| s.scroll as i64).unwrap_or(-1), app.m.panel, app.m.scene.name()); if let Some(a) = &app.m.arch { println!("after click: dscroll {}", a.dscroll as i64); } }
@@ -3853,6 +4165,19 @@ mod chrome_tests {
         assert_eq!(act_label(&Act::WinMin), "win_min"); // scripts grep these in --dump-hits / --click output; renaming breaks them silently
         assert_eq!(act_label(&Act::WinMax), "win_max");
         assert_eq!(act_label(&Act::WinClose), "win_close");
+        assert_eq!(act_label(&Act::MdCopy(2, 1, 0)), "md_copy 2 1 0"); // prod116
+    }
+
+    #[test]
+    fn code_copy_takes_only_the_fence_body() { // prod116: no ``` lines, no language name, never a half-streamed fence
+        let mut s = Sess::default();
+        s.blocks.push(Blk::Asst("前\n```rust\nlet x = 1;\n```\n後".into()));
+        assert_eq!(fence_text(&s, 0, 0).as_deref(), Some("let x = 1;"));
+        assert!(fence_text(&s, 0, 1).is_none());
+        s.partial = "```\nopen".into();
+        assert!(fence_text(&s, 1, 0).is_none());
+        s.partial = "```\na\n```".into();
+        assert_eq!(fence_text(&s, 1, 0).as_deref(), Some("a"));
     }
 
     #[test]
@@ -4056,7 +4381,7 @@ mod prod23_tests { // #2 no face in the rows, #3 one cat, #4 the band's hover wo
         let head = &src[a..b]; for k in ["perm_label", "pick_label", "short_path(&s.cwd", "Act::ModelMenu"] { assert!(!head.contains(k), "heading still has {k}"); }
         assert!(src[b..].contains("self.draw_band("), "the band is drawn under the input");
     }
-    fn sess() -> Sess { Sess { id: 1, name: "n".into(), cwd: "C:/work/proj".into(), branch: "main".into(), state: "waiting".into(), pending: 0, perm_mode: "acceptEdits".into(), model: "opus".into(), effort: String::new(), run_model: "sonnet".into(), run_effort: String::new(), run_perm: String::new(), run_cwd: String::new(), note: String::new(), blocks: vec![], partial: String::new(), terms: vec![], scroll: 0.0, send_gen: 0, resumable: false, forkable: false, queue: vec![], unread: 0, last_note: String::new(), ports: vec![], dev_urls: vec![], done_at: 0, turns: 0, started: 0, ed: Default::default() } }
+    fn sess() -> Sess { Sess { id: 1, name: "n".into(), cwd: "C:/work/proj".into(), branch: "main".into(), state: "waiting".into(), pending: 0, perm_mode: "acceptEdits".into(), model: "opus".into(), effort: String::new(), run_model: "sonnet".into(), run_effort: String::new(), run_perm: String::new(), run_cwd: String::new(), note: String::new(), blocks: vec![], partial: String::new(), terms: vec![], scroll: 0.0, send_gen: 0, resumable: false, forkable: false, queue: vec![], unread: 0, last_note: String::new(), ports: vec![], dev_urls: vec![], done_at: 0, turns: 0, started: 0, agent: String::new(), ed: Default::default() } }
     #[test] fn band_hover_words_and_the_mascot_state_words() {
         let mut m = Model::new(); m.sessions.insert(1, sess());
         assert!(tip_text(&Act::BandCwd(1), &m).unwrap().starts_with("作業フォルダ: C:/work/proj")); assert!(tip_text(&Act::BandPerm(1), &m).unwrap().contains("編集は自動"));
@@ -4164,7 +4489,7 @@ mod prod24_tests { // two displays that finished their job are gone: the sidebar
 #[cfg(test)]
 mod prod39_tests { // the archived sessions expand INSIDE the session pane: every record is kept, collapsed is the default, and the geometry rides the existing scroll rules.
     use super::*;
-    fn sess() -> Sess { Sess { id: 1, name: "n".into(), cwd: "C:/work/proj".into(), branch: "main".into(), state: "waiting".into(), pending: 0, perm_mode: "acceptEdits".into(), model: "opus".into(), effort: String::new(), run_model: "sonnet".into(), run_effort: String::new(), run_perm: String::new(), run_cwd: String::new(), note: String::new(), blocks: vec![], partial: String::new(), terms: vec![], scroll: 0.0, send_gen: 0, resumable: false, forkable: false, queue: vec![], unread: 0, last_note: String::new(), ports: vec![], dev_urls: vec![], done_at: 0, turns: 0, started: 0, ed: Default::default() } }
+    fn sess() -> Sess { Sess { id: 1, name: "n".into(), cwd: "C:/work/proj".into(), branch: "main".into(), state: "waiting".into(), pending: 0, perm_mode: "acceptEdits".into(), model: "opus".into(), effort: String::new(), run_model: "sonnet".into(), run_effort: String::new(), run_perm: String::new(), run_cwd: String::new(), note: String::new(), blocks: vec![], partial: String::new(), terms: vec![], scroll: 0.0, send_gen: 0, resumable: false, forkable: false, queue: vec![], unread: 0, last_note: String::new(), ports: vec![], dev_urls: vec![], done_at: 0, turns: 0, started: 0, agent: String::new(), ed: Default::default() } }
     #[test] fn pane_keeps_every_record_and_shows_only_while_expanded() {
         let mut m = Model::new(); m.sessions.insert(1, sess());
         let items: Vec<Value> = (0..60).map(|i| json!({"title": format!("zz arch row {i}"), "ended": "2026-11-27 09:15:00"})).collect();
@@ -4213,7 +4538,7 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
     }
     #[test] fn the_zoom_row_shows_the_steps_and_never_removes_an_item() {
         let mut m = Model::new(); m.cfg = json!({"summary_source": "cloud"});
-        assert_eq!(settings_rows(&m), vec![0, 1, 2, 9, 5, 4, 6, 7, 8, 10]);
+        assert_eq!(settings_rows(&m), vec![0, 1, 2, 9, 5, 4, 6, 7, 8, 10, 11]);
         m.cfg["summary_source"] = json!("local"); assert!(settings_rows(&m).contains(&3), "the URL row stays with the local source");
         let (label, opts, cur) = opt_list(&m, 9, "ink"); assert!(label.contains("ズーム"));
         assert_eq!(opts.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), ["80", "90", "100", "110", "125", "150"]);
@@ -4462,6 +4787,15 @@ mod prod98_tests { // @ file / $ skill / / command lists: scan, filter, insert, 
         let mut m = pm(); typ(&mut m, "cost US$"); assert!(ed(&m).pick.is_none() && ed(&m).note.is_empty(), "$ glued to a word is just money");
         let mut m = pm(); typ(&mut m, "  $"); assert!(ed(&m).pick.is_some(), "leading spaces still count as the head (send trims them)");
     }
+    #[test] fn new_popup_picks_become_one_independent_request() {
+        let p = NewPick { mk: 1, perm: 2, orch: true, eff: 4 }; let r = p.request("tok");
+        assert_eq!((r["agent"].as_str(), r["model"].as_str(), r["permission_mode"].as_str(), r["orch"].as_bool(), r["effort"].as_str(), r["ui_token"].as_str()), (Some("claude"), Some("opus"), Some("bypassPermissions"), Some(true), Some("xhigh"), Some("tok")));
+        assert!(r.get("template").is_none(), "no template: the host starts from its default and applies the picks");
+        // 司令塔 / 慎重 / a Claude model never ride along with another CLI, even if the switches were left on
+        let r = NewPick { mk: 2, perm: 1, orch: true, eff: 5 }.request("t"); assert_eq!((r["agent"].as_str(), r["orch"].as_bool(), r.get("effort").is_none(), r.get("model").is_none()), (Some("opencode"), Some(false), true, true));
+        assert_eq!(NewPick { mk: 0, ..Default::default() }.request("t")["effort"], "", "default effort is sent as empty so a template's own is dropped"); assert_eq!(NewPick { mk: 0, eff: 5, ..Default::default() }.request("t")["effort"], "max");
+        assert_eq!(act_label(&Act::NewMk(3)), "new_mk 3");
+    }
     #[test] fn slash_lists_custom_and_four_builtins_but_never_clear_or_model() {
         let mut m = pm(); typ(&mut m, "/");
         assert_eq!(names(&m), vec!["ops:restart", "compact", "context", "cost", "usage"], "custom (subfolder = ops: namespace) first, then the 4 verified built-ins");
@@ -4608,5 +4942,53 @@ mod prod98_tests { // @ file / $ skill / / command lists: scan, filter, insert, 
         let (_, cut) = hachiware::trigger::scan_files(&p, 50, 1000); assert!(cut);
         // a missing folder: a clear note instead of a list
         let mut m = pm(); m.sessions.get_mut(&1).unwrap().cwd = "C:/definitely/not/here".into(); typ(&mut m, "@"); assert!(ed(&m).pick.is_none() && ed(&m).note.contains("作業フォルダ"));
+    }
+}
+
+mod prod105_tests { // selecting chat text: the pure part (which text lies between two positions) and the Ctrl+C gate
+    use super::*;
+    fn sess() -> Sess {
+        let mut s = Sess::default();
+        s.blocks = vec![Blk::User("first question".into()), Blk::Asst("answer one 😀 end".into()),
+            Blk::Tool { id: "t".into(), name: "Bash".into(), input: "ls".into(), raw: "{}".into(), result: Some("ok".into()), open: false },
+            Blk::Asst("answer two".into())];
+        s
+    }
+    #[test] fn within_one_block() { let s = sess(); assert_eq!(sel_extract(&s, Pos(0, 6), Pos(0, 14)), "question"); }
+    #[test] fn across_blocks_skips_a_folded_tool_and_joins_with_a_blank_line() {
+        let s = sess(); assert_eq!(sel_extract(&s, Pos(0, 6), Pos(3, 6)), "question\n\nanswer one 😀 end\n\nanswer");
+    }
+    #[test] fn an_opened_tool_body_is_selectable() {
+        let mut s = sess(); if let Blk::Tool { open, .. } = &mut s.blocks[2] { *open = true; }
+        assert!(sel_extract(&s, Pos(1, 0), Pos(3, 0)).contains("── 結果 ──\nok"));
+    }
+    #[test] fn a_backwards_drag_gives_the_same_text() { let s = sess(); assert_eq!(sel_extract(&s, Pos(3, 6), Pos(0, 6)), sel_extract(&s, Pos(0, 6), Pos(3, 6))); }
+    #[test] fn offsets_past_the_end_and_stale_blocks_never_panic() {
+        let s = sess();
+        assert_eq!(sel_extract(&s, Pos(0, 0), Pos(0, 9999)), "first question");
+        assert_eq!(sel_extract(&s, Pos(99, 5), Pos(120, 7)), "");
+        assert_eq!(sel_extract(&s, Pos(3, 9999), Pos(1, 0)), "answer one 😀 end\n\nanswer two");
+    }
+    #[test] fn emoji_are_cut_on_utf16_units_without_breaking() {
+        let s = sess(); // "answer one " is 11 units, the emoji takes 2
+        assert_eq!(sel_extract(&s, Pos(1, 11), Pos(1, 13)), "😀");
+        assert_eq!(sel_extract(&s, Pos(1, 11), Pos(1, 12)), "\u{fffd}", "half a pair is replaced, never a panic or a lone surrogate");
+    }
+    #[test] fn the_streaming_text_is_the_block_after_the_last() {
+        let mut s = sess(); s.partial = "typing now".into();
+        assert_eq!(sel_extract(&s, Pos(3, 7), Pos(4, 6)), "two\n\ntyping");
+    }
+    #[test] fn ctrl_c_prefers_the_selection_of_the_open_session_only() {
+        let mut m = Model::new(); m.sessions.insert(1, sess()); m.cur = Some(1);
+        assert_eq!(sel_copy_text(&m), None, "no selection");
+        m.sel = Some(Sel { sid: 1, a: Pos(0, 0), f: Pos(0, 5), down: false }); assert_eq!(sel_copy_text(&m).as_deref(), Some("first"));
+        m.sel = Some(Sel { sid: 2, a: Pos(0, 0), f: Pos(0, 5), down: false }); assert_eq!(sel_copy_text(&m), None, "another session's selection is not copied");
+        m.sel = Some(Sel { sid: 1, a: Pos(0, 3), f: Pos(0, 3), down: false }); assert_eq!(sel_copy_text(&m), None, "an empty range copies nothing");
+    }
+    #[test] fn typing_ends_the_selection_but_a_control_character_does_not() {
+        let mut m = Model::new(); m.sessions.insert(1, sess()); m.cur = Some(1);
+        m.sel = Some(Sel { sid: 1, a: Pos(0, 0), f: Pos(0, 5), down: false });
+        chat_char(&mut m, '\u{3}'); assert!(m.sel.is_some(), "the WM_CHAR of Ctrl+C itself keeps it");
+        chat_char(&mut m, 'a'); assert!(m.sel.is_none());
     }
 }

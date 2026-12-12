@@ -588,7 +588,7 @@ chk p71-the-wheel-walks-one-step-per-notch "$ZW" '^zoom-wheel 100 -> 125$'
 $UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-picked-150.png" --sid 1 --settings --optpick 9 --click "$ZPC" --settle 1600 >/dev/null 2>&1; sleep 1 # the pick goes through the background worker like every other row's save - give it the same time the window would
 chk p71-a-click-on-a-step-saves-it "$($C req '{"cmd":"config_get"}')" '"ui_zoom":150'
 chk p71-the-saved-step-is-shown-and-scaled "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-settings-150.png" --sid 1 --settings --dump-zoom 2>&1)" '^zoom 150 x1.5$'
-chk p71-a-short-window-still-keeps-every-item "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-settings-125-tight.png" --sid 1 --settings --ui-zoom 125 --w 900 --h 620 --dump-hits 2>&1 | grep -ac '^hit .* set_row ')" '^11$'
+chk p71-a-short-window-still-keeps-every-item "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-settings-125-tight.png" --sid 1 --settings --ui-zoom 125 --w 900 --h 620 --dump-hits 2>&1 | grep -ac '^hit .* set_row ')" '^1[12]$' # 12 = the 11 prod71 rows + prod115's remote row; 11 when the conditional local-URL row is absent (host config not read)
 chk p71-an-unlisted-step-never-saves "$($C req '{"cmd":"config_set","ui_zoom":107}')" 'invalid ui_zoom: 107'
 $C req '{"cmd":"config_set","ui_zoom":100}' >/dev/null # leave the saved zoom at its default so nothing else in this run draws scaled
 # ---- prod74: the voice-model question is HACHIWARE's own panel (no OS message box), and every notice speaks from a bubble above the cat.

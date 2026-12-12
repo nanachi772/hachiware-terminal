@@ -1,12 +1,16 @@
 //! HACHIWARE: shared pieces for the resident host (hachiware-host) and the UI client (hachiware).
+pub mod agents;
 pub mod anim;
 pub mod archive;
 pub mod blocks;
 pub mod img;
 pub mod keys;
 pub mod links;
+pub mod md;
 pub mod mask;
+pub mod orch;
 pub mod proto;
+pub mod remote;
 pub mod pty;
 pub mod termlog;
 pub mod tpl;

@@ -25,12 +25,12 @@ pub fn fallback_title(text: &str) -> String {
     if n == 0 { "(無題)".into() } else if n <= 24 { one } else { format!("{}…", one.chars().take(24).collect::<String>()) }
 }
 
-/// Validate/clean an LLM answer: first line, quotes stripped, at most 30 characters; None if empty.
+/// Validate/clean an LLM answer: first line, quotes stripped, at most 20 characters; None if empty.
 pub fn clean_title(raw: &str) -> Option<String> {
     let l = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let l = l.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '「' | '」' | '『' | '』' | '。' | '.' | '*' | '#') || c.is_whitespace());
     let l = l.strip_prefix("タイトル:").or_else(|| l.strip_prefix("タイトル：")).unwrap_or(l).trim();
-    if l.is_empty() { None } else { Some(l.chars().take(30).collect()) }
+    if l.is_empty() { None } else { Some(l.chars().take(20).collect()) }
 }
 
 /// Literal loopback IP or the exact name "localhost" (a name like 127.evil.example is NOT accepted).
@@ -50,7 +50,9 @@ fn dechunk(body: &str) -> String {
 
 /// Ask a local OpenAI-compatible chat endpoint for a short title. Refuses non-loopback hosts (nothing leaves the PC).
 pub fn llm_title(url: &str, model: &str, text: &str) -> Result<String, String> { gen_title(&Source::Local { url: url.into(), model: model.into() }, text) }
-const TITLE_PROMPT: &str = "次の指示文の内容を表す、日本語の短いタイトル（20文字以内、1行、引用符や記号なし）だけを出力してください。";
+const TITLE_PROMPT: &str = "次の指示文または会話の、今の主題を表す日本語のタイトルを出力してください。条件: 名詞句で15文字前後（最大20文字）、1行、引用符・記号・句点なし。「〜できません」「〜です」のような状態や文章にしない。タイトルだけを出力すること。";
+/// prod112: the title is renewed after the 1st finished turn, then every 5th turn (6, 11, ...).
+pub fn retitle_due(turns: u32) -> bool { turns >= 1 && (turns - 1) % 5 == 0 }
 const SUMMARY_PROMPT: &str = "次の会話の内容を、日本語で2文以内・100文字以内に要約してください。要約だけを出力してください。";
 
 /// prod22: where titles / summaries come from. Claude (default; uses the Pro quota) or the local OpenAI-compatible server (loopback only).
@@ -71,7 +73,7 @@ impl Source {
     }
 }
 pub fn gen_title(src: &Source, text: &str) -> Result<String, String> {
-    let raw = src.chat(TITLE_PROMPT, &text.chars().take(600).collect::<String>(), 48)?;
+    let raw = src.chat(TITLE_PROMPT, &text.chars().take(1800).collect::<String>(), 48)?;
     clean_title(&raw).ok_or_else(|| "empty title".into())
 }
 pub fn gen_summary(src: &Source, convo: &str) -> Result<String, String> {
@@ -195,7 +197,8 @@ mod tests {
         assert_eq!(fallback_title("あいうえおかきくけこさしすせそたちつてとなにぬねのは"), "あいうえおかきくけこさしすせそたちつてとなにぬね…");
         assert_eq!(fallback_title("   "), "(無題)");
     }
-    #[test] fn clean() { assert_eq!(clean_title("「README追記」\nおまけ").as_deref(), Some("README追記")); assert_eq!(clean_title(" \n"), None); assert_eq!(clean_title("タイトル: 設計レビュー。").as_deref(), Some("設計レビュー")); }
+    #[test] fn clean() { assert_eq!(clean_title("「README追記」\nおまけ").as_deref(), Some("README追記")); assert_eq!(clean_title(" \n"), None); assert_eq!(clean_title("タイトル: 設計レビュー。").as_deref(), Some("設計レビュー")); assert_eq!(clean_title(&"あ".repeat(40)).unwrap().chars().count(), 20); }
+    #[test] fn retitle_schedule() { let due: Vec<u32> = (0..13).filter(|t| retitle_due(*t)).collect(); assert_eq!(due, vec![1, 6, 11]); }
     #[test] fn settings_url_check() {
         assert!(check_loopback_url("http://127.0.0.1:8080").is_ok() && check_loopback_url("http://localhost:1234/v1").is_ok() && check_loopback_url("http://[::1]:80").is_ok());
         assert!(check_loopback_url("http://192.168.1.5:8080").is_err() && check_loopback_url("https://127.0.0.1").is_err() && check_loopback_url("http://127.evil.example").is_err());

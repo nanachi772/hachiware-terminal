@@ -169,6 +169,13 @@ impl AgentJob {
         }
         Ok(child)
     }
+    /// prod122: every process in this job is killed when the job handle closes - i.e. when the process that owns it dies, however it dies
+    /// (the host ends a session with TerminateProcess on the adapter, which can run no cleanup).
+    pub fn kill_on_close(&self) -> bool {
+        use windows::Win32::System::JobObjects::*;
+        unsafe { let mut i = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default(); i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(self.0, JobObjectExtendedLimitInformation, &i as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_ok() }
+    }
     /// true if `pid` is inside the job. Fail closed: if the process cannot be inspected, treat it as inside.
     pub fn contains(&self, pid: u32) -> bool {
         use windows::Win32::System::Threading::*;

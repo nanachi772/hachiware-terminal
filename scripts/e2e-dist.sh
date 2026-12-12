@@ -9,8 +9,8 @@ wp(){ echo "$1" | sed 's#/#\\#g'; }
 rm -rf "$D"; mkdir -p "$D"
 export TARGET=${TARGET:-target}
 bash scripts/package.sh "$D/pkg" > "$D/package.log" 2>&1 || { echo "FAIL package :: $(tail -3 "$D/package.log")"; exit 1; }
-for f in hachiware.exe hachiware-host.exe hachiware-ctl.exe ghostty-vt.dll install-task.ps1 INSTALL.md VERSION.txt; do chk "dist-has-$f" "$(ls "$D/pkg")" "^$f\$"; done
-chk dist-has-nothing-else "$(ls "$D/pkg" | wc -l)" '^7$'
+for f in hachiware.exe hachiware-host.exe hachiware-ctl.exe hachiware-agent.exe ghostty-vt.dll install-task.ps1 INSTALL.md VERSION.txt LICENSE-ghostty-vt.txt; do chk "dist-has-$f" "$(ls "$D/pkg")" "^$f\$"; done
+chk dist-has-nothing-else "$(ls "$D/pkg" | wc -l)" '^9$'
 chk dist-version-lists-hashes "$(cat "$D/pkg/VERSION.txt")" 'hachiware-host.exe'
 chk dist-no-test-stubs "$(ls "$D/pkg" | grep -ac fake)" '^0$'
 export HACHIWARE_HOME="$D/home" HACHIWARE_PIPE=hachiware-test-dist; mkdir -p "$D/home"

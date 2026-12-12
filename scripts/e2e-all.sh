@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.." || exit 1
 fail=0
 mkdir -p data-e2e-out
 echo "=== e2e-host ==="; bash scripts/e2e-host.sh > data-e2e-out/host.txt 2>&1 || fail=1; grep -aE '^(PASS|FAIL)' data-e2e-out/host.txt | tail -6
+echo "=== e2e-remote ==="; bash scripts/e2e-remote.sh > data-e2e-out/remote.txt 2>&1 || fail=1; grep -aE "^(PASS|FAIL|ALL|SOME)" data-e2e-out/remote.txt | tail -3
 echo "=== e2e-ui ==="; bash scripts/e2e-ui.sh > data-e2e-out/ui.txt 2>&1 || fail=1; grep -aE '^(PASS|FAIL)|frame:' data-e2e-out/ui.txt | tail -6
 echo "=== e2e-board ==="; bash scripts/e2e-board.sh > data-e2e-out/board.txt 2>&1 || fail=1; grep -aE "^(PASS|FAIL)|board e2e" data-e2e-out/board.txt | tail -4
 if [ "${SKIP_WINDOW:-0}" = "1" ]; then echo "SKIP e2e-window (SKIP_WINDOW=1)"; else echo "=== e2e-window (real window) ==="; bash scripts/e2e-window.sh > data-e2e-out/window.txt 2>&1 || fail=1; grep -aE '^(PASS|FAIL)' data-e2e-out/window.txt; fi

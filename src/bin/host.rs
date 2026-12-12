@@ -2,6 +2,7 @@
 //! so closing the UI does not stop them. Clients talk JSON lines over a local named pipe (see proto.rs).
 //! No network access, no telemetry; nothing is read from other tools' auth files.
 #![windows_subsystem = "windows"] // prod28: the resident host has no console window of its own (its children are made with CREATE_NO_WINDOW or ConPTY)
+use hachiware::agents::Agent;
 use hachiware::archive;
 use hachiware::blocks::Blocks;
 use hachiware::proto::{self, b64dec, b64enc};
@@ -39,11 +40,19 @@ struct Session {
     dev_urls: Vec<(u32, String)>,
     // 3.3 title / 3.4 archive bookkeeping
     named: bool, title_src: &'static str, started: u64, started_iso: String, first_prompt: String, claude_sid: String, turns: u32, archived: bool,
+    // prod119: which CLI agent runs this session ("claude" | "opencode"); decided by the template's "agent" field. claude_sid holds that agent's own session id.
+    agent: &'static str,
     // prod78: the one-press アーカイブ on a live session: end it, and take it off the list as soon as its archive record is written
     drop_after: bool,
     // prod25 R10: which child run this entry belongs to; a reader thread of an older run must not touch a resumed entry
     run_gen: u64,
+    // prod120: orchestrator. orch = a 司令塔 session (its answers are scanned for a delegation block); parent = the orchestrator this worker session was started by (0 = none);
+    // rounds = delegations since the user last typed; deleg = the tasks it is waiting on. Memory only (a restart ends the delegation; the cards remain).
+    orch: bool, parent: u32, rounds: u32, deleg: Vec<Deleg>,
+    // prod127: the resolved launch (a template with the model / permission / 司令塔 picks applied) when the session was made from picks; Null = look the template up by name. Resume / fork reuse it.
+    launch: Value,
 }
+struct Deleg { child: u32, task: hachiware::orch::Task, out: Option<Result<String, String>> }
 static RUN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 struct TermS { id: u32, sid: u32, pty: Arc<Pty>, buf: Vec<u8>, cols: u16, rows: u16, blocks: Blocks, log: Option<hachiware::termlog::TermLog> } // gone as soon as the shell ends or the user closes it
 struct State {
@@ -55,11 +64,13 @@ static JOB: std::sync::LazyLock<proto::AgentJob> = std::sync::LazyLock::new(prot
 
 /// prod20 #5: the picks the UI offers. Template args may carry any id; only a request is held to this list.
 const MODELS: [&str; 3] = ["sonnet", "opus", "haiku"];
-const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+// prod130: the full range `claude --effort` accepts (claude --help: low, medium, high, xhigh, max)
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 fn valid_pick(flag: &str, v: &str) -> bool { if flag == "--model" { MODELS.contains(&v) } else { EFFORTS.contains(&v) } }
 /// request field "model" / "effort": Ok(None) when absent, Err when not in the offered list
 fn pick(req: &Value, k: &str) -> Result<Option<String>, String> {
     let Some(v) = req[k].as_str() else { return Ok(None) };
+    if k == "effort" && v.is_empty() { return Ok(None); } // prod130: "" = Claude Code's own default; picks_of carries it
     if valid_pick(if k == "model" { "--model" } else { "--effort" }, v) { Ok(Some(v.to_string())) } else { Err(format!("invalid {k}: {v}")) }
 }
 fn arg_val(args: &[String], flag: &str) -> Option<String> { args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned() }
@@ -87,15 +98,39 @@ fn load_cfg() -> Value {
 }
 fn save_cfg(v: &Value) { let _ = std::fs::write(cfg_path(), serde_json::to_string_pretty(v).unwrap()); }
 
+/// prod104: the phone link. One manager per host; `remote_apply` makes the running state match config.json (idempotent).
+static REMOTE: std::sync::OnceLock<hachiware::remote::Manager> = std::sync::OnceLock::new();
+static REMOTE_ERR: Mutex<String> = Mutex::new(String::new());
+fn remote() -> &'static hachiware::remote::Manager {
+    // HACHIWARE_REMOTE_BIND: tests only; remote.rs still refuses anything but loopback / Tailscale
+    REMOTE.get_or_init(|| hachiware::remote::Manager::new(Some(proto::data_dir()), Arc::new(hachiware::remote::PipeBackend), proto::env("REMOTE_BIND").and_then(|s| s.parse().ok())))
+}
+fn remote_cfg() -> (bool, u16) { let c = load_cfg(); (c["remote"]["enabled"] == true, c["remote"]["port"].as_u64().filter(|p| (1024..=65535).contains(p)).unwrap_or(hachiware::remote::DEFAULT_PORT as u64) as u16) }
+/// prod115: Windows logon autostart = a HKCU Run value pointing at hachiware.exe (the UI, which starts this host). reg.exe keeps this free of a new crate feature.
+/// HACHIWARE_RUN_KEY (tests only) swaps the key so a test never touches the real Run list.
+fn autostart_set(on: bool) -> Result<(), String> {
+    let key = proto::env("RUN_KEY").unwrap_or_else(|| r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into());
+    let mut c = Command::new("reg"); c.creation_flags(NO_WINDOW).stdin(Stdio::null());
+    if on {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("hachiware.exe");
+        c.args(["add", &key, "/v", "HACHIWARE", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"]);
+    } else { c.args(["delete", &key, "/v", "HACHIWARE", "/f"]); }
+    let o = c.output().map_err(|e| e.to_string())?;
+    // deleting a value that is not there is already the wanted state
+    if o.status.success() || !on { Ok(()) } else { Err(format!("autostart: {}", String::from_utf8_lossy(&o.stderr).trim())) }
+}
+fn remote_apply() { let (on, port) = remote_cfg(); *REMOTE_ERR.lock().unwrap() = remote().apply(on, port).err().unwrap_or_default(); }
+fn remote_status() -> Value { let (on, port) = remote_cfg(); let mut v = remote().status(); v["enabled"] = on.into(); v["port"] = port.into(); v["error"] = REMOTE_ERR.lock().unwrap().clone().into(); v["autostart"] = (load_cfg()["remote"]["autostart"] == true).into(); v }
+
 fn broadcast(st: &mut State, line: String) { st.subs.retain(|s| s.send(line.clone()).is_ok()); }
 fn session_info(s: &Session) -> Value {
-    json!({"ev":"session","id":s.id,"name":s.name,"cwd":s.cwd,"branch":s.branch,"state":s.state,"template":s.template,"terms":s.terms,"pending":s.pending.len(),"note":s.note,"title_src":s.title_src,"perm_mode":s.perm_mode,"model":s.model,"effort":s.effort,"run_model":s.run_model,"run_effort":s.run_effort,"run_perm":s.run_perm,"run_cwd":s.run_cwd,"resumable":resumable(s),"forkable":forkable(s),"queue":s.queue,"unread":s.unread,"last_note":s.last_note,"turns":s.turns,"started":s.started,"ports":s.ports,"dev_urls":s.dev_urls.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>()})
+    json!({"ev":"session","id":s.id,"name":s.name,"cwd":s.cwd,"branch":s.branch,"state":s.state,"template":s.template,"terms":s.terms,"pending":s.pending.len(),"note":s.note,"title_src":s.title_src,"agent":s.agent,"orch":s.orch,"parent":s.parent,"perm_mode":s.perm_mode,"model":s.model,"effort":s.effort,"run_model":s.run_model,"run_effort":s.run_effort,"run_perm":s.run_perm,"run_cwd":s.run_cwd,"resumable":resumable(s),"forkable":forkable(s),"queue":s.queue,"unread":s.unread,"last_note":s.last_note,"turns":s.turns,"started":s.started,"ports":s.ports,"dev_urls":s.dev_urls.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>()})
 }
 /// 3.11: a finished session whose Claude Code session id is known can be continued with --resume.
 /// 3.15: the agent is mid-answer (running) or blocked on a permission prompt: a new instruction must wait its turn.
 fn busy(s: &Session) -> bool { s.state == "running" || !s.pending.is_empty() }
 /// prod78: a fork only needs the Claude Code session id - the source may be running (it is not touched; the fork starts from its last completed turn).
-fn forkable(s: &Session) -> bool { !s.claude_sid.is_empty() }
+fn forkable(s: &Session) -> bool { !s.claude_sid.is_empty() && s.agent != "antigravity" } // prod124: agy has no way to fork a conversation
 fn resumable(s: &Session) -> bool { s.state == "done" && s.child.is_none() && !s.claude_sid.is_empty() }
 
 static PERSIST_LOCK: Mutex<()> = Mutex::new(());
@@ -105,8 +140,8 @@ fn persist(sh: &Shared) {
     let recs: Vec<Value> = { let st = sh.lock().unwrap();
         let mut v: Vec<&Session> = st.sessions.values().filter(|s| !s.claude_sid.is_empty()).collect();
         let skip = v.len().saturating_sub(restore::MAX_SESSIONS); v.drain(..skip);
-        v.iter().map(|s| json!({"id":s.id,"name":s.name,"cwd":s.cwd,"template":s.template,"perm_mode":s.perm_mode,"model":s.model,"effort":s.effort,"claude_sid":s.claude_sid,"named":s.named,"title_src":s.title_src,
-            "started":s.started,"started_iso":s.started_iso,"first_prompt":s.first_prompt,"turns":s.turns,"archived":s.archived,"branch":s.branch})).collect() };
+        v.iter().map(|s| json!({"id":s.id,"name":s.name,"cwd":s.cwd,"template":s.template,"perm_mode":s.perm_mode,"model":s.model,"effort":s.effort,"claude_sid":s.claude_sid,"agent":s.agent,"named":s.named,"title_src":s.title_src,
+            "started":s.started,"started_iso":s.started_iso,"first_prompt":s.first_prompt,"turns":s.turns,"archived":s.archived,"branch":s.branch,"launch":s.launch})).collect() };
     let recs: Vec<Value> = recs.iter().map(hachiware::mask::mask_value).collect(); // 3.16: sessions.json holds the first instruction too
     let _g = PERSIST_LOCK.lock().unwrap();
     restore::save_records(&proto::data_dir(), &recs);
@@ -124,7 +159,7 @@ fn restore_sessions(sh: &Shared) {
         let history = restore::load_history(&dir, id);
         let s = Session { id, name: js("name"), cwd: js("cwd"), template: js("template"), state: "done", branch: js("branch"), history, stdin: None, child: None, terms: vec![], pending: vec![], queue: vec![], unread: 0, last_note: String::new(), ports: vec![], dev_urls: vec![],
             note: "前回のセッションです。「↻」で続きから再開できます".into(), perm_mode: js("perm_mode"), model: js("model"), effort: js("effort"), run_model: String::new(), run_effort: String::new(), run_perm: String::new(), run_cwd: String::new(), named: r["named"].as_bool().unwrap_or(false), title_src: static_src(r["title_src"].as_str().unwrap_or("")),
-            started: r["started"].as_u64().unwrap_or(0), started_iso: js("started_iso"), first_prompt: js("first_prompt"), claude_sid: csid.to_string(), turns: r["turns"].as_u64().unwrap_or(0) as u32, archived: r["archived"].as_bool().unwrap_or(false), drop_after: false, run_gen: 0 };
+            started: r["started"].as_u64().unwrap_or(0), started_iso: js("started_iso"), first_prompt: js("first_prompt"), claude_sid: csid.to_string(), turns: r["turns"].as_u64().unwrap_or(0) as u32, archived: r["archived"].as_bool().unwrap_or(false), agent: Agent::from_name(r["agent"].as_str().unwrap_or("")).unwrap_or(Agent::Claude).name(), drop_after: false, run_gen: 0, orch: false, parent: 0, rounds: 0, deleg: vec![], launch: r["launch"].clone() };
         st.next = st.next.max(id + 1);
         if !s.archived { late_archive.push(id); } // the host died before the 3.4 archive write: do it now
         st.sessions.insert(id, s);
@@ -206,43 +241,125 @@ fn record(sh: &Shared, sid: u32, ev: Value) {
     if ev["type"] != "stream_event" { restore::append_history(&proto::data_dir(), sid, &hachiware::mask::mask_value(&ev).to_string()); } // prod25 R8: the history file is masked at save time too (a restored chat shows the masked text) // 3.11: finals only (deltas are redundant after the assistant message)
 }
 
+/// prod119: the template a new session of this agent starts from (the first config template marked with that agent, else the built-in one). None = the default template.
+fn template_for_agent(agent: Option<&str>) -> Option<String> {
+    if agent? == "orchestrator" { // prod120: the 司令塔 (first config template marked "orchestrate":true, else the built-in)
+        return Some(load_cfg()["templates"].as_array().into_iter().flatten().find(|t| t["orchestrate"] == true).and_then(|t| t["name"].as_str().map(String::from)).unwrap_or_else(|| orchestrator_builtin()["name"].as_str().unwrap().to_string()));
+    }
+    let a = Agent::from_name(agent?)?; if !a.is_adapter() { return None; }
+    let cfg = load_cfg();
+    Some(cfg["templates"].as_array().into_iter().flatten().find(|t| t["agent"] == a.name()).and_then(|t| t["name"].as_str().map(String::from)).unwrap_or_else(|| agent_builtin(a)["name"].as_str().unwrap().to_string()))
+}
+/// prod119: used when config.json has no OpenCode template. Free DeepSeek via OpenCode's own provider list; edit / add templates in config.json to use another provider/model.
+fn opencode_builtin() -> Value { json!({"name": "OpenCode", "agent": "opencode", "args": ["--model", hachiware::agents::OPENCODE_DEFAULT_MODEL]}) }
+/// prod124: the built-in template of each CLI agent. Codex / Antigravity carry no model: the CLI's own default (and sign-in) decides; add a config.json template with "agent":"codex" / "antigravity" and "args":["--model", ...] to pin one.
+fn agent_builtin(a: Agent) -> Value { match a { Agent::OpenCode => opencode_builtin(), Agent::Codex => json!({"name": "Codex", "agent": "codex", "args": []}), _ => json!({"name": "Antigravity", "agent": "antigravity", "args": []}) } }
+/// prod120: the 司令塔 - a Claude Code session whose standing instructions teach it the delegation block (src/orch.rs). Not in the template list unless config.json has its own "orchestrate":true template.
+fn orchestrator_builtin() -> Value { json!({"name": "司令塔", "orchestrate": true, "args": ["--append-system-prompt", hachiware::orch::system_prompt()]}) }
+/// prod127: the three independent picks of a new session. agent = claude | opencode | codex | antigravity (model is the separate `model` pick, Claude only);
+/// orch = 司令塔 (Claude only); careful = 慎重 (effort medium, Claude only). None = leave what the template says.
+#[derive(Clone, Debug, Default)]
+struct Picks { agent: Option<String>, orch: Option<bool>, careful: Option<bool>, effort: Option<String> } // effort: Some("") = no --effort flag (Claude Code's own default), Some(level) = that level (prod130)
+/// A `new` request is "picks mode" when it carries `orch` / `careful`, or names an agent AND a template. Anything else is the older shape
+/// (template, or an agent that maps to its own template) and behaves exactly as before.
+fn picks_of(req: &Value) -> Result<Option<Picks>, String> {
+    let b = |k: &str| -> Result<Option<bool>, String> { match &req[k] { Value::Null => Ok(None), Value::Bool(x) => Ok(Some(*x)), _ => Err(format!("{k} must be true or false")) } };
+    let (orch, careful) = (b("orch")?, b("careful")?);
+    let effort = match &req["effort"] { Value::Null => None, Value::String(e) if e.is_empty() || EFFORTS.contains(&e.as_str()) => Some(e.clone()), _ => return Err(format!("invalid effort: {}", req["effort"])) };
+    let agent = req["agent"].as_str().map(String::from);
+    if orch.is_none() && careful.is_none() && effort.is_none() && !(agent.is_some() && req["template"].is_string()) { return Ok(None); }
+    if let Some(a) = &agent { if a != "orchestrator" && Agent::from_name(a).is_none() { return Err(format!("invalid agent: {a}")); } }
+    let orch = if agent.as_deref() == Some("orchestrator") { Some(true) } else { orch };
+    let agent = agent.map(|a| if a == "orchestrator" { "claude".to_string() } else { a });
+    Ok(Some(Picks { agent, orch, careful, effort }))
+}
+fn tagent(t: &Value) -> Agent { t["agent"].as_str().and_then(Agent::from_name).unwrap_or(Agent::Claude) }
+/// prod127: `t` (the chosen template) with the picks applied. Switching the agent swaps the whole launch for that agent's own base (the first config
+/// template of that agent, else the built-in), keeping only the folder - model / args / advisor / permission of the old template never leak across.
+fn apply_picks(cfg: &Value, t: Value, p: &Picks) -> Result<Value, String> {
+    let want = match p.agent.as_deref() { None => tagent(&t), Some(n) => Agent::from_name(n).ok_or(format!("invalid agent: {n}"))? };
+    let mut t = if want == tagent(&t) { t } else {
+        let base = cfg["templates"].as_array().into_iter().flatten().find(|x| tagent(x) == want && x["orchestrate"] != true).cloned()
+            .unwrap_or_else(|| if want.is_adapter() { agent_builtin(want) } else { json!({"name":"標準","command":"claude","args":["--model","sonnet"],"advisor":"opus"}) });
+        let mut b = base; if let Some(o) = b.as_object_mut() { for k in ["permission_mode", "cwd", "orchestrate"] { o.remove(k); } }
+        b["name"] = t["name"].clone(); if !t["cwd"].is_null() { b["cwd"] = t["cwd"].clone(); } b
+    };
+    if want != Agent::Claude {
+        if p.orch == Some(true) { return Err("司令塔は Claude でだけ使えます".into()); }
+        if p.careful == Some(true) || p.effort.as_deref().is_some_and(|e| !e.is_empty()) { return Err("エフォートは Claude でだけ使えます".into()); }
+        return Ok(t);
+    }
+    let mut args: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+    match p.orch {
+        Some(true) => { strip_flag(&mut args, "--append-system-prompt"); args.push("--append-system-prompt".into()); args.push(hachiware::orch::system_prompt().into()); t["orchestrate"] = true.into(); }
+        Some(false) => { if t["orchestrate"] == true { strip_flag(&mut args, "--append-system-prompt"); } if let Some(o) = t.as_object_mut() { o.remove("orchestrate"); } }
+        None => {}
+    }
+    match p.careful {
+        Some(true) => { strip_flag(&mut args, "--effort"); args.push("--effort".into()); args.push("medium".into()); if t["advisor"].is_null() { t["advisor"] = "opus".into(); } }
+        Some(false) => { if arg_val(&args, "--effort").as_deref() == Some("medium") { strip_flag(&mut args, "--effort"); } } // only what 慎重 adds: a template's own `--effort high` is not ours to drop
+        None => {}
+    }
+    match p.effort.as_deref() { // prod130: an explicit level wins over 慎重; "" drops the flag (whatever the template had)
+        Some("") => strip_flag(&mut args, "--effort"),
+        Some(e) => { strip_flag(&mut args, "--effort"); args.push("--effort".into()); args.push(e.into()); }
+        None => {}
+    }
+    t["args"] = args.into(); Ok(t)
+}
+/// prod127: the 3 picks a template stands for, for the phone's preset buttons: agent, Claude model (sonnet / opus / other), permission, 司令塔, 慎重.
+fn template_pick(t: &Value, dm: &str) -> Value {
+    let a = tagent(t); let args: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    json!({"agent": a.name(), "model": if a == Agent::Claude { arg_val(&args, "--model").unwrap_or_else(|| "sonnet".into()) } else { String::new() },
+        "permission_mode": t["permission_mode"].as_str().unwrap_or(dm), "orch": a == Agent::Claude && t["orchestrate"] == true, "careful": a == Agent::Claude && arg_val(&args, "--effort").as_deref() == Some("medium"), "effort": if a == Agent::Claude { arg_val(&args, "--effort").unwrap_or_default() } else { String::new() }})
+}
+fn agent_bin() -> String { proto::env("AGENT_BIN").unwrap_or_else(|| std::env::current_exe().map(|p| p.with_file_name("hachiware-agent.exe").to_string_lossy().to_string()).unwrap_or_else(|_| "hachiware-agent.exe".into())) }
+
 /// `resume`: Some(id) continues that finished session (same host id, same Claude Code session via --resume) instead of creating a new one.
-fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, template: Option<String>, mode_override: Option<String>, model: Option<String>, effort: Option<String>, resume: Option<u32>, fork: bool) -> Result<u32, String> {
+fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, template: Option<String>, mode_override: Option<String>, model: Option<String>, effort: Option<String>, resume: Option<u32>, fork: bool, trusted_override: bool, picks: Option<Picks>) -> Result<u32, String> {
     let (mut name, mut cwd, mut template, mut mode_override, mut model, mut effort) = (name, cwd, template, mode_override, model, effort);
-    let mut resume_sid = String::new(); let mut trusted_mode = false;
+    let mut resume_sid = String::new(); let mut trusted_mode = trusted_override; let mut stored_launch = Value::Null;
     if let Some(rid) = resume {
         let st = sh.lock().unwrap();
         let s = st.sessions.get(&rid).ok_or("no such session")?;
         if !(if fork { forkable(s) } else { resumable(s) }) { return Err(if fork { "session can not be forked (no Claude Code session id yet)" } else { "session is not resumable (still running, or no Claude Code session id)" }.into()); }
         (name, cwd, template, mode_override, resume_sid) = (Some(if fork { format!("{} 分岐", s.name) } else { s.name.clone() }), Some(s.cwd.clone()), Some(s.template.clone()), Some(s.perm_mode.clone()).filter(|m| !m.is_empty()), s.claude_sid.clone()); trusted_mode = true; // prod33: the session's own mode (set by the UI or a template) is kept on resume
-        (model, effort) = (Some(s.model.clone()), Some(s.effort.clone())); // resume keeps the session's own pick (a pick made while it was running takes effect now)
+        stored_launch = s.launch.clone(); (model, effort) = (Some(s.model.clone()), Some(s.effort.clone())); // resume keeps the session's own pick (a pick made while it was running takes effect now)
     }
     let cfg = load_cfg();
     let tname = template.or_else(|| cfg["default_template"].as_str().map(String::from)).unwrap_or_else(|| cfg["templates"][0]["name"].as_str().unwrap_or("標準").to_string());
-    let t = cfg["templates"].as_array().and_then(|a| a.iter().find(|t| t["name"] == tname.as_str())).cloned().ok_or(format!("template not found: {tname}"))?;
+    let t = if stored_launch.is_object() { stored_launch.clone() } else { cfg["templates"].as_array().and_then(|a| a.iter().find(|t| t["name"] == tname.as_str())).cloned().or_else(|| [opencode_builtin(), agent_builtin(Agent::Codex), agent_builtin(Agent::Antigravity), orchestrator_builtin()].into_iter().find(|b| b["name"] == tname.as_str())).ok_or(format!("template not found: {tname}"))? };
+    // prod127: the three independent picks (agent+model / permission / 司令塔 [/ 慎重]) are applied on top of the chosen template; the result is what this session runs with, and is kept for resume
+    let (t, launch_rec) = match &picks { Some(p) => { let t = apply_picks(&cfg, t, p)?; let l = t.clone(); (t, l) } None => (t, stored_launch) };
+    if picks.is_some() && tagent(&t).is_adapter() { (model, effort) = (None, None); } // a Claude model / effort id means nothing to another CLI
+    let agent = t["agent"].as_str().and_then(Agent::from_name).unwrap_or(Agent::Claude); // prod119
+    let orch = agent == Agent::Claude && t["orchestrate"].as_bool() == Some(true); // prod120
     // 3.23: template folder wins over the default folder
     let cwd = cwd.or_else(|| t["cwd"].as_str().map(String::from)).or_else(|| cfg["default_cwd"].as_str().map(String::from)).unwrap_or_else(|| ".".into());
     if !std::path::Path::new(&cwd).is_dir() { return Err(format!("cwd not found: {cwd}")); }
-    let command = t["command"].as_str().unwrap_or("claude").to_string();
+    let command = if agent.is_adapter() { agent_bin() } else { t["command"].as_str().unwrap_or("claude").to_string() };
     // Without --permission-prompt-tool stdio, claude auto-DENIES anything needing approval (observed 2.1.331) instead of sending can_use_tool.
-    let mut args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"].map(String::from).to_vec();
+    let mut args: Vec<String> = if agent.is_adapter() { ["--agent", agent.name()].map(String::from).to_vec() } // prod119: the adapter (src/bin/agent.rs) takes --permission-mode / --resume / --fork-session / --model like claude does
+        else { ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"].map(String::from).to_vec() };
     // Permission mode: explicit request > template > config default > "default" (confirm every time = safest). Passed to claude as --permission-mode.
-    // bypassPermissions can NOT be requested over the pipe (override / config_set): only a template in config.json (edited by the user) may select it.
+    // bypassPermissions can NOT be requested by a plain pipe client: only the local UI / the phone server (prod108, both present ui_token) or a template
+    // in config.json (edited by the user) may select it.
     if mode_override.as_deref() == Some("bypassPermissions") && !trusted_mode { return Err("bypassPermissions can only be set in a config.json template".into()); }
     let perm_mode = mode_override.or_else(|| t["permission_mode"].as_str().map(String::from)).or_else(|| cfg["default_permission_mode"].as_str().map(String::from)).unwrap_or_else(|| "default".into());
-    if !matches!(perm_mode.as_str(), "default" | "acceptEdits" | "bypassPermissions") { return Err(format!("invalid permission_mode: {perm_mode}")); }
+    if !matches!(perm_mode.as_str(), "default" | "acceptEdits" | "plan" | "bypassPermissions") { return Err(format!("invalid permission_mode: {perm_mode}")); }
     args.push("--permission-mode".into()); args.push(perm_mode.clone());
     if !resume_sid.is_empty() { args.push("--resume".into()); args.push(resume_sid.clone()); if fork { args.push("--fork-session".into()); } } // prod55: a fork continues from the same history but is a NEW Claude session
     // prod20 #5: model / effort follow the same order as the permission mode: explicit pick (request / session) > template args > config default_model / default_effort > claude's own default
     let mut targs: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
     for (flag, pick, key) in [("--model", model.filter(|x| !x.is_empty()), "default_model"), ("--effort", effort.filter(|x| !x.is_empty()), "default_effort")] {
         if let Some(v) = pick { strip_flag(&mut targs, flag); targs.push(flag.into()); targs.push(v); }
-        else if arg_val(&targs, flag).is_none() { if let Some(v) = cfg[key].as_str().filter(|v| valid_pick(flag, v)) { targs.push(flag.into()); targs.push(v.into()); } }
+        else if agent == Agent::Claude && arg_val(&targs, flag).is_none() { if let Some(v) = cfg[key].as_str().filter(|v| valid_pick(flag, v)) { targs.push(flag.into()); targs.push(v.into()); } }
     }
+    if agent == Agent::OpenCode && arg_val(&targs, "--model").is_none() { targs.push("--model".into()); targs.push(hachiware::agents::OPENCODE_DEFAULT_MODEL.into()); }
     let (run_model, run_effort) = (arg_val(&targs, "--model").unwrap_or_default(), arg_val(&targs, "--effort").unwrap_or_default());
     args.extend(targs);
     let mut note = String::new();
-    if let Some(adv) = t["advisor"].as_str() {
+    if let Some(adv) = t["advisor"].as_str().filter(|_| agent == Agent::Claude) {
         let supported = sh.lock().unwrap().advisor_supported;
         match supported { Some(true) => { args.push("--advisor".into()); args.push(adv.into()); }
             _ => note = format!("--advisor {adv} は この claude では未対応/未確認のため付けていません") }
@@ -257,12 +374,12 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
     let my_gen = RUN_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let id = { let mut st = sh.lock().unwrap();
         if let Some(rid) = resume.filter(|_| !fork) { // resumed run: revive the existing entry (history, title, id stay), new child
-            if let Some(s) = st.sessions.get_mut(&rid) { s.state = "waiting"; s.model = run_model.clone(); s.effort = run_effort.clone(); s.run_model = run_model; s.run_effort = run_effort; s.perm_mode = perm_mode.clone(); s.run_perm = perm_mode; s.run_cwd = cwd.clone(); s.stdin = stdin; s.child = Some(child); s.pending.clear(); s.queue.clear(); s.note = String::new(); s.started = archive::now_epoch(); s.started_iso = archive::now_local(); s.archived = false; s.run_gen = my_gen; }
+            if let Some(s) = st.sessions.get_mut(&rid) { s.state = "waiting"; s.model = run_model.clone(); s.effort = run_effort.clone(); s.run_model = run_model; s.run_effort = run_effort; s.perm_mode = perm_mode.clone(); s.run_perm = perm_mode; s.run_cwd = cwd.clone(); s.stdin = stdin; s.child = Some(child); s.pending.clear(); s.queue.clear(); s.note = String::new(); s.started = archive::now_epoch(); s.started_iso = archive::now_local(); s.archived = false; s.run_gen = my_gen; s.orch = orch; s.rounds = 0; s.deleg.clear(); s.launch = launch_rec; }
             push_session(&mut st, rid); rid
         } else {
         let id = st.next; st.next += 1;
         let name = name.unwrap_or_else(|| std::path::Path::new(&cwd).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| format!("session {id}")));
-        st.sessions.insert(id, Session { id, name, cwd: cwd.clone(), template: tname, state: "waiting", branch: git_branch(&cwd), history: vec![], stdin, child: Some(child), terms: vec![], pending: vec![], queue: vec![], unread: 0, last_note: String::new(), ports: vec![], dev_urls: vec![], note, perm_mode: perm_mode.clone(), model: run_model.clone(), effort: run_effort.clone(), run_model, run_effort, run_perm: perm_mode.clone(), run_cwd: cwd.clone(), named: name_given, title_src: if name_given { "manual" } else { "folder" }, started: archive::now_epoch(), started_iso: archive::now_local(), first_prompt: String::new(), claude_sid: String::new(), turns: 0, archived: false, drop_after: false, run_gen: my_gen });
+        st.sessions.insert(id, Session { id, name, cwd: cwd.clone(), template: tname, state: "waiting", branch: git_branch(&cwd), history: vec![], stdin, child: Some(child), terms: vec![], pending: vec![], queue: vec![], unread: 0, last_note: String::new(), ports: vec![], dev_urls: vec![], note, perm_mode: perm_mode.clone(), model: run_model.clone(), effort: run_effort.clone(), run_model, run_effort, run_perm: perm_mode.clone(), run_cwd: cwd.clone(), named: name_given, title_src: if name_given { "manual" } else { "folder" }, started: archive::now_epoch(), started_iso: archive::now_local(), first_prompt: String::new(), claude_sid: String::new(), turns: 0, archived: false, agent: agent.name(), drop_after: false, run_gen: my_gen, orch, parent: 0, rounds: 0, deleg: vec![], launch: launch_rec });
         push_session(&mut st, id); id } };
     let sh2 = sh.clone();
     std::thread::spawn(move || {
@@ -271,19 +388,30 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             let (ty, sub) = (v["type"].as_str().unwrap_or(""), v["subtype"].as_str().unwrap_or(""));
             if ty == "system" && sub != "init" { continue; } // hook_* etc. is noise for the UI
-            let mut next: Option<String> = None; let mut refresh = false;
+            let mut next: Option<String> = None; let mut refresh = false; let mut retitle = false;
+            let mut settle: Option<(u32, Result<String, String>)> = None; let mut deleg_start: Option<(Vec<hachiware::orch::Task>, String, String)> = None; let mut orch_note: Option<String> = None; // prod120
             {
                 let mut st = sh2.lock().unwrap();
                 let usage_snap = if ty == "result" { st.usage.clone() } else { Value::Null };
                 if let Some(s) = st.sessions.get_mut(&id) {
                     match ty {
                         "control_request" if v["request"]["subtype"] == "can_use_tool" => { s.pending.push((v["request_id"].as_str().unwrap_or("").to_string(), v["request"]["input"].clone(), v["request"]["permission_suggestions"].clone())); s.state = "waiting"; let n = format!("承認待ち: {}", v["request"]["tool_name"].as_str().unwrap_or("?")); notify(s, n); }
-                        "result" => { s.pending.clear(); s.state = "waiting"; s.turns += 1; refresh = true;
+                        "result" => { s.pending.clear(); s.state = "waiting"; s.turns += 1; refresh = true; retitle = !s.named && archive::retitle_due(s.turns);
                             let txt = jtext(&v["result"]); let low = txt.to_lowercase();
+                            // prod120: a worker's answer settles its slot in the orchestrator; an orchestrator's answer may carry a delegation block
+                            if s.parent != 0 { settle = Some((s.parent, if v["is_error"] == true { Err(txt.clone()) } else { Ok(txt.clone()) })); }
+                            let mut delegating = false;
+                            if s.orch && v["is_error"] != true {
+                                use hachiware::orch::{parse, round_allowed, Parsed, MAX_ROUNDS};
+                                let p = parse(&txt);
+                                if p != Parsed::None && !round_allowed(s.rounds) { s.note = format!("委譲は1回の指示につき{MAX_ROUNDS}回までです。続けるには指示を送ってください"); }
+                                else if let Parsed::Tasks(t) = p { s.rounds += 1; s.deleg = t.iter().map(|k| Deleg { child: 0, task: k.clone(), out: None }).collect(); orch_note = Some(format!("{}件を振り分けます: {}", t.len(), t.iter().map(|k| k.title.as_str()).collect::<Vec<_>>().join(" / "))); deleg_start = Some((t, s.run_cwd.clone(), s.run_perm.clone())); delegating = true; }
+                                else if let Parsed::Bad(why) = p { s.rounds += 1; orch_note = Some(format!("振り分けできませんでした: {why}")); if write_child(s, &json!({"type":"user","message":{"role":"user","content":hachiware::orch::bad_message(&why)}})).is_ok() { s.state = "running"; delegating = true; } }
+                            }
                             let n = if v["is_error"] != true { format!("完了: {}", short(&txt)) } else if hachiware::usage::is_usage_limit(&low) { save_caps(&usage_snap); "使用制限で停止".to_string() } else { format!("エラー: {}", short(&txt)) };
-                            notify(s, n);
-                            // 3.15: the answer ended -> send the oldest queued instruction (empty queue: nothing happens)
-                            if !s.queue.is_empty() { let t = s.queue.remove(0); if write_child(s, &json!({"type":"user","message":{"role":"user","content":t}})).is_ok() { s.state = "running"; next = Some(t); } else { s.queue.clear(); } } }
+                            if delegating { s.state = "running"; } else { notify(s, n); }
+                            // 3.15: the answer ended -> send the oldest queued instruction (empty queue: nothing happens). While delegating, the worker results come first.
+                            if !delegating && !s.queue.is_empty() { s.rounds = 0; let t = s.queue.remove(0); if write_child(s, &json!({"type":"user","message":{"role":"user","content":t}})).is_ok() { s.state = "running"; next = Some(t); } else { s.queue.clear(); } } }
                         "system" => { if let Some(x) = v["session_id"].as_str() { if s.claude_sid != x { refresh = true; } s.claude_sid = x.to_string(); } }
                         _ => {}
                     }
@@ -294,15 +422,22 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
             if refresh { let sh3 = sh2.clone(); std::thread::spawn(move || { let v = usage_now(&sh3); let mut st = sh3.lock().unwrap(); st.usage = v.clone(); broadcast(&mut st, v.to_string()); }); }
             let save = ty == "system" || ty == "result";
             record(&sh2, id, v);
+            if retitle { retitle_async(&sh2, id); }
             if let Some(t) = next { record(&sh2, id, json!({"type":"hachiware_user","text":t})); auto_title(&sh2, id, &t); }
+            if let Some(t) = orch_note { record(&sh2, id, json!({"type":"hachiware_orch","text":t})); }
+            if let Some((tasks, cwd, perm)) = deleg_start { orch_start(&sh2, id, tasks, cwd, perm); }
+            if let Some((p, r)) = settle { orch_settle(&sh2, p, id, r); }
             if save { persist(&sh2); }
         }
         // The child closed its stdout. Reap it WITHOUT the state lock held: wait() can sit for seconds while a
         // Claude Code child shuts down, and any request stuck behind that lock froze the window (2026-11-26 report).
         let child = { let mut st = sh2.lock().unwrap(); if let Some(s) = st.sessions.get_mut(&id).filter(|s| s.run_gen == my_gen) { s.state = "done"; s.pending.clear(); s.queue.clear(); s.stdin = None; } push_session(&mut st, id); st.sessions.get_mut(&id).filter(|s| s.run_gen == my_gen).and_then(|s| s.child.take()) };
         if let Some(mut c) = child { let _ = c.wait(); }
+        let ended_parent = { let st = sh2.lock().unwrap(); st.sessions.get(&id).map_or(0, |s| s.parent) }; // prod120: a worker that ended without an answer still settles its slot (a no-op if it already did)
+        if ended_parent != 0 { orch_settle(&sh2, ended_parent, id, Err("ワーカーのセッションが答えを返さずに終了しました".into())); }
+        let last = final_title(&sh2, id); // prod112: last title from the whole conversation, generated with the lock released
         let mut st = sh2.lock().unwrap(); // the archive write stays short (no child wait inside it)
-        if let Some(s) = st.sessions.get_mut(&id).filter(|s| s.run_gen == my_gen) { if !s.archived { s.archived = true; archive_session(s); } } // 3.4 (prod25 R10: only if the entry still belongs to THIS run - a resume during the wait owns it now): a finished session is never just dropped
+        if let Some(s) = st.sessions.get_mut(&id).filter(|s| s.run_gen == my_gen) { if let Some(t) = last.filter(|_| !s.named) { s.name = t; s.title_src = "llm"; } if !s.archived { s.archived = true; archive_session(s); } } // 3.4 (prod25 R10: only if the entry still belongs to THIS run - a resume during the wait owns it now): a finished session is never just dropped
         let gone = st.sessions.get(&id).filter(|s| s.run_gen == my_gen && s.drop_after && s.archived && s.child.is_none() && s.terms.is_empty()).is_some(); // prod78: one-press アーカイブ - the record is written, so the card leaves the list now
         if gone { st.sessions.remove(&id); broadcast(&mut st, json!({"ev":"session_gone","id":id}).to_string()); }
         drop(st); if gone { SUMMARIES.lock().unwrap().remove(&id); restore::drop_history(&proto::data_dir(), id); } persist(&sh2);
@@ -310,11 +445,58 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
     Ok(id)
 }
 
+/// prod120: start one worker session per task (same folder and permission mode as the orchestrator - the model never chooses either), send each its prompt.
+/// Every slot ends up settled exactly one way: the worker's answer, an error result, its stdout closing, a failed start, or the watchdog's time limit.
+fn orch_start(sh: &Shared, parent: u32, tasks: Vec<hachiware::orch::Task>, cwd: String, perm: String) {
+    let limit = proto::env("ORCH_TIMEOUT").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900); // shortcut: one limit for every worker, from the start of the delegation; per-task limits when a long worker is needed
+    for (i, t) in tasks.iter().enumerate() {
+        let slot = 1_000_000 + i as u32; // stands in for the worker id until it exists (also used if it never does)
+        { let mut st = sh.lock().unwrap(); if let Some(d) = st.sessions.get_mut(&parent).and_then(|p| p.deleg.get_mut(i)) { d.child = slot; } }
+        match spawn_session(sh, Some(format!("↳ {}", t.title)), Some(cwd.clone()), template_for_agent(Some(t.agent.name())), Some(perm.clone()), None, None, None, false, perm == "bypassPermissions", None) {
+            Err(e) => orch_settle(sh, parent, slot, Err(format!("ワーカーを起動できません: {e}"))),
+            Ok(cid) => {
+                let sent = { let mut st = sh.lock().unwrap();
+                    if let Some(d) = st.sessions.get_mut(&parent).and_then(|p| p.deleg.get_mut(i)) { d.child = cid; }
+                    let r = match st.sessions.get_mut(&cid) { Some(c) => { c.parent = parent; let r = write_child(c, &json!({"type":"user","message":{"role":"user","content":t.prompt}})); if r.is_ok() { c.state = "running"; } r } None => Err("no such session".into()) };
+                    push_session(&mut st, cid); r };
+                match sent { Ok(()) => record(sh, cid, json!({"type":"hachiware_user","text":t.prompt})), Err(e) => orch_settle(sh, parent, cid, Err(format!("指示を送れません: {e}"))) }
+            }
+        }
+    }
+    let sh = sh.clone();
+    std::thread::spawn(move || { // watchdog: nothing waits forever
+        std::thread::sleep(std::time::Duration::from_secs(limit));
+        let late: Vec<u32> = { let st = sh.lock().unwrap(); st.sessions.get(&parent).map(|p| p.deleg.iter().filter(|d| d.out.is_none()).map(|d| d.child).collect()).unwrap_or_default() };
+        for c in late {
+            { let mut st = sh.lock().unwrap(); if let Some(s) = st.sessions.get_mut(&c) { s.stdin = None; if let Some(ch) = s.child.as_mut() { let _ = ch.kill(); } } }
+            orch_settle(&sh, parent, c, Err(format!("時間切れ（{limit}秒）で止めました")));
+        }
+    });
+}
+
+/// prod120: record one worker's outcome; when the last slot is filled, hand ONE results message to the orchestrator (a no-op for an already settled / unknown slot).
+fn orch_settle(sh: &Shared, parent: u32, child: u32, r: Result<String, String>) {
+    let line = {
+        let mut st = sh.lock().unwrap();
+        let Some(p) = st.sessions.get_mut(&parent) else { return };
+        let Some(d) = p.deleg.iter_mut().find(|d| d.child == child && d.out.is_none()) else { return };
+        d.out = Some(r);
+        if p.deleg.iter().any(|d| d.out.is_none()) { return; }
+        let items: Vec<_> = p.deleg.drain(..).map(|d| (d.task, d.out.unwrap_or_else(|| Err("結果なし".into())))).collect();
+        let (ok, ng) = (items.iter().filter(|(_, o)| o.is_ok()).count(), items.iter().filter(|(_, o)| o.is_err()).count());
+        let sent = write_child(p, &json!({"type":"user","message":{"role":"user","content":hachiware::orch::results_message(&items)}}));
+        let line = match sent { Ok(()) => { p.state = "running"; format!("結果を受け取りました（成功{ok}・失敗{ng}）") }
+            Err(_) => { p.note = "ワーカーの結果を司令塔に渡せませんでした（セッションが終了していました）".into(); format!("結果を渡せませんでした（成功{ok}・失敗{ng}）") } };
+        push_session(&mut st, parent); line
+    };
+    record(sh, parent, json!({"type":"hachiware_orch","text":line}));
+}
+
 /// 3.4: append the finished session to the local archive (title, dates, folder, links to reports/diffs).
 fn archive_session(s: &Session) {
     let rec = json!({"uid": format!("{}-{}", s.started, s.id), "id": s.id, "title": s.name, "title_src": s.title_src, "started": s.started_iso, "ended": archive::now_local(),
         "started_epoch": s.started, "ended_epoch": archive::now_epoch(), "cwd": s.cwd, "branch": s.branch, "template": s.template,
-        "first_prompt": s.first_prompt.chars().take(200).collect::<String>(), "claude_session_id": s.claude_sid, "turns": s.turns,
+        "first_prompt": s.first_prompt.chars().take(200).collect::<String>(), "claude_session_id": s.claude_sid, "agent": s.agent, "turns": s.turns,
         "links": archive::find_links(&s.cwd, s.started),
         "summary": SUMMARIES.lock().unwrap().get(&s.id).map(|x| x.1.clone()).unwrap_or_default()}); // 3.14: only if a summary was already made (hover); the archive never waits for the model
     archive::archive_append(&proto::data_dir(), &rec);
@@ -372,6 +554,27 @@ fn auto_title(sh: &Shared, sid: u32, text: &str) {
         Ok(t) => { let mut st = sh.lock().unwrap(); if let Some(s) = st.sessions.get_mut(&sid) { if !s.named && s.title_src == "fallback" { s.name = t; s.title_src = "llm"; push_session(&mut st, sid); drop(st); persist(&sh); } } }
         Err(e) => eprintln!("title llm unavailable ({e}); keeping fallback title"),
     });
+}
+
+/// prod112: the model input for a renewed title = first instruction + the recent exchange (masked).
+fn title_input(first: &str, history: &[String]) -> String { format!("最初の指示: {}
+
+最近のやり取り:
+{}", first.chars().take(300).collect::<String>(), convo_text(history)) }
+/// prod112: one Haiku call; Err/None keeps the current title (never emptied). Manual names (named) are never touched.
+fn make_title(sh: &Shared, sid: u32) -> Option<String> {
+    let (first, hist) = { let st = sh.lock().unwrap(); let s = st.sessions.get(&sid)?; if s.named || s.first_prompt.is_empty() { return None; } (s.first_prompt.clone(), s.history.clone()) };
+    let src = archive::Source::from_cfg(&load_cfg());
+    if src.disabled() { return None; }
+    archive::gen_title(&src, &title_input(&first, &hist)).map_err(|e| eprintln!("retitle unavailable ({e}); keeping title")).ok()
+}
+fn retitle_async(sh: &Shared, sid: u32) {
+    let sh = sh.clone();
+    std::thread::spawn(move || if let Some(t) = make_title(&sh, sid) { let mut st = sh.lock().unwrap(); if let Some(s) = st.sessions.get_mut(&sid) { if !s.named { s.name = t; s.title_src = "llm"; push_session(&mut st, sid); drop(st); persist(&sh); } } });
+}
+fn final_title(sh: &Shared, sid: u32) -> Option<String> {
+    if sh.lock().unwrap().sessions.get(&sid).map_or(true, |s| s.turns < 2) { return None; } // 1-turn sessions already got theirs
+    make_title(sh, sid)
 }
 
 fn write_child(s: &mut Session, v: &Value) -> Result<(), String> {
@@ -463,6 +666,15 @@ fn ui_token() -> &'static str {
     UI_TOKEN.get_or_init(|| { use std::hash::{BuildHasher, Hasher}; let mut s = String::new();
         for i in 0..3u64 { let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(i ^ std::process::id() as u64); s += &format!("{:016x}", h.finish()); } s })
 }
+/// prod106/109: the folders a phone may name: default folder + template folders + folders of sessions that exist (only real directories, no duplicates).
+fn remote_folders(sh: &Shared, c: &Value) -> Vec<String> {
+    let mut folders: Vec<String> = c["default_cwd"].as_str().into_iter().chain(c["templates"].as_array().into_iter().flatten().filter_map(|t| t["cwd"].as_str())).map(String::from).collect();
+    for s in sh.lock().unwrap().sessions.values() { folders.push(s.cwd.clone()); }
+    let mut seen = std::collections::HashSet::new();
+    folders.retain(|f| !f.is_empty() && std::path::Path::new(f).is_dir() && seen.insert(f.replace('\\', "/").trim_end_matches('/').to_lowercase()));
+    folders
+}
+fn used_template(sh: &Shared, n: &str) -> bool { sh.lock().unwrap().sessions.values().any(|s| s.template == n) }
 fn from_ui(req: &Value) -> bool { req["ui_token"].as_str() == Some(ui_token()) }
 fn handle(sh: &Shared, mut f: std::fs::File) {
     // Refuse clients inside the agent job (claude children, PTY shells and their descendants): they must not
@@ -476,9 +688,9 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
     let id = |k: &str| req[k].as_u64().unwrap_or(0) as u32;
     let t0 = std::time::Instant::now(); // a slow command here means the state lock or child I/O held things up; logged locally only
     let r: Result<Value, String> = (|| match cmd {
-        "new" => spawn_session(sh, req["name"].as_str().map(String::from), req["cwd"].as_str().map(String::from), req["template"].as_str().map(String::from), req["permission_mode"].as_str().map(String::from), pick(&req, "model")?, pick(&req, "effort")?, None, false).map(|sid| json!({"sid":sid})),
-        "resume" => spawn_session(sh, None, None, None, None, None, None, Some(req["sid"].as_u64().ok_or("sid")? as u32), false).map(|sid| json!({"sid":sid})),
-        "fork" => spawn_session(sh, None, None, None, None, None, None, Some(req["sid"].as_u64().ok_or("sid")? as u32), true).map(|sid| json!({"sid":sid})), // prod55: a new card that continues this session's conversation
+        "new" => spawn_session(sh, req["name"].as_str().map(String::from), req["cwd"].as_str().map(String::from), req["template"].as_str().map(String::from).or_else(|| if picks_of(&req).ok().flatten().is_some() { None } else { template_for_agent(req["agent"].as_str()) }), req["permission_mode"].as_str().map(String::from), pick(&req, "model")?, pick(&req, "effort")?, None, false, from_ui(&req), picks_of(&req)?).map(|sid| json!({"sid":sid})),
+        "resume" => spawn_session(sh, None, None, None, None, None, None, Some(req["sid"].as_u64().ok_or("sid")? as u32), false, false, None).map(|sid| json!({"sid":sid})),
+        "fork" => spawn_session(sh, None, None, None, None, None, None, Some(req["sid"].as_u64().ok_or("sid")? as u32), true, false, None).map(|sid| json!({"sid":sid})), // prod55: a new card that continues this session's conversation
         "list" => { let st = sh.lock().unwrap(); Ok(json!({"sessions": st.sessions.values().map(session_info).collect::<Vec<_>>()})) }
         "send" => {
             let text = req["text"].as_str().ok_or("text")?.to_string();
@@ -487,10 +699,11 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
             // "continue and take this along", so ▶ and 送信 need not be two presses; ▶ stays for a resume with no message.
             // The same resume path as ▶ runs first (same entry, --resume <saved id>), then the delivery below goes to the new child.
             let paused = { let st = sh.lock().unwrap(); let s = st.sessions.get(&sid).ok_or("no such session")?; s.stdin.is_none() && resumable(s) };
-            if paused { spawn_session(sh, None, None, None, None, None, None, Some(sid), false)?; }
+            if paused { spawn_session(sh, None, None, None, None, None, None, Some(sid), false, false, None)?; }
             let mut st = sh.lock().unwrap();
             let s = st.sessions.get_mut(&sid).ok_or("no such session")?;
             if s.stdin.is_none() { return Err("session ended".into()); } // still closed: ended WITHOUT a Claude Code id to continue from (the UI puts the typed text back)
+            s.rounds = 0; // prod120: a new instruction from the user starts a fresh delegation budget
             if busy(s) { s.queue.push(text); let n = s.queue.len(); push_session(&mut st, sid); return Ok(json!({"queued":n})); } // 3.15
             write_child(s, &json!({"type":"user","message":{"role":"user","content":text}}))?;
             s.state = "running";
@@ -617,6 +830,75 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
                 c["keybinds"] = Value::Object(out);
             }
             save_cfg(&c); Ok(c) }
+        // prod104 (spec 6): phone link. Off unless config.json remote.enabled is true; binds a Tailscale address only (see remote.rs).
+        // Only reachable over the pipe from outside the agent job (handle() above), so an agent cannot switch it on or mint a pairing QR.
+        "remote_status" => Ok(remote_status()),
+        "remote_set" => { let mut c = load_cfg(); if !c["remote"].is_object() { c["remote"] = json!({}); }
+            if let Some(b) = req["enabled"].as_bool() { c["remote"]["enabled"] = b.into(); }
+            if let Some(p) = req["port"].as_u64() { if !(1024..=65535).contains(&p) { return Err(format!("invalid port: {p}")); } c["remote"]["port"] = p.into(); }
+            save_cfg(&c); remote_apply(); Ok(remote_status()) }
+        // prod115: settings toggle. On = start the server now + have Windows start HACHIWARE at logon; off = stop the server + unregister. Off is the default.
+        "remote_autostart" => { let b = req["enabled"].as_bool().ok_or("enabled")?;
+            autostart_set(b)?; let mut c = load_cfg(); if !c["remote"].is_object() { c["remote"] = json!({}); }
+            c["remote"]["autostart"] = b.into(); c["remote"]["enabled"] = b.into();
+            save_cfg(&c); remote_apply(); Ok(remote_status()) }
+        // prod106: what a phone may pick when it creates a session. prod108 (user decision 2026-12-02): bypassPermissions templates are offered like any
+        // other - the phone may start a fully automatic session. Folders = template folders + default folder + folders of sessions that already exist.
+        "remote_choices" => { let c = load_cfg(); let dm = c["default_permission_mode"].as_str().unwrap_or("default");
+            let ts: Vec<&Value> = c["templates"].as_array().into_iter().flatten().filter(|t| t["name"].is_string()).collect();
+            // prod121: the 司令塔 is always offered (flagged "orch"); the built-in one is added when config.json has no "orchestrate":true template
+            let mut tl: Vec<Value> = ts.iter().map(|t| json!({"name":t["name"],"perm_mode":t["permission_mode"].as_str().unwrap_or(dm),"set_mode":t["permission_mode"],"cwd":t["cwd"],"orch":t["orchestrate"] == true,"agent":t["agent"],"pick":template_pick(t, dm)})).collect();
+            if !tl.iter().any(|t| t["orch"] == true) { let b = orchestrator_builtin(); if !tl.iter().any(|t| t["name"] == b["name"]) { tl.push(json!({"name":b["name"],"perm_mode":dm,"set_mode":null,"cwd":null,"orch":true,"builtin":true,"pick":template_pick(&b, dm)})); } }
+            // prod123: OpenCode is offered on the phone too. A config template marked "agent":"opencode" is already in the list above; when there is
+            // none, add the same built-in template the PC's "＋ OpenCode" starts from (not editable on the phone, like the built-in 司令塔).
+            // prod124: the same for Codex and Antigravity
+            for a in [Agent::OpenCode, Agent::Codex, Agent::Antigravity] { if !ts.iter().any(|t| t["agent"] == a.name()) { let b = agent_builtin(a); if !tl.iter().any(|t| t["name"] == b["name"]) { tl.push(json!({"name":b["name"],"perm_mode":dm,"set_mode":null,"cwd":null,"orch":false,"agent":a.name(),"builtin":true,"pick":template_pick(&b, dm)})); } } }
+            // prod127: the three independent choices of the new-session form (the presets above only fill them in). model ids are the ones `new` accepts for Claude.
+            Ok(json!({"templates": tl, "default_template": c["default_template"], "folders": remote_folders(sh, &c),
+                "agents": [{"id":"claude","label":"Claude","models":[{"id":"sonnet","label":"Sonnet"},{"id":"opus","label":"Opus"}]},{"id":"opencode","label":"OpenCode（無料 DeepSeek）"},{"id":"codex","label":"Codex"},{"id":"antigravity","label":"Antigravity"}],
+                "efforts": EFFORTS.iter().map(|e| json!({"id":e})).collect::<Vec<_>>(),
+                "perms": [{"id":"default","label":"毎回確認"},{"id":"acceptEdits","label":"編集は自動"},{"id":"bypassPermissions","label":"全部自動"}]})) }
+        // prod109: launch-template management from the phone. The phone writes only name / permission_mode / cwd; a NEW template copies command, args and
+        // advisor from the default template, an edit leaves every other key alone. cwd must be one of the folders remote_choices offers.
+        "remote_tpl_save" => { let mut c = load_cfg();
+            let snap = c.clone(); // prod127: apply_picks reads the config while `ts` below borrows it mutably
+            let name: String = req["name"].as_str().ok_or("name")?.trim().to_string();
+            if name.is_empty() || name.chars().count() > 40 || name.chars().any(|ch| ch.is_control()) { return Err("invalid name".into()); }
+            let pm = match req["permission_mode"].as_str().filter(|m| !m.is_empty()) { None => None, Some(v @ ("default" | "acceptEdits" | "plan")) => Some(v), Some("bypassPermissions") if from_ui(&req) => Some("bypassPermissions"), Some(v) => return Err(format!("invalid permission_mode: {v}")) };
+            let cwd = match req["cwd"].as_str().filter(|d| !d.is_empty()) { None => None, Some(d) => { let n = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase(); Some(remote_folders(sh, &c).into_iter().find(|f| n(f) == n(d)).ok_or("folder not offered")?) } };
+            let dt = c["default_template"].as_str().map(String::from);
+            let orig = req["orig"].as_str().map(String::from);
+            let ts = c["templates"].as_array_mut().ok_or("no templates")?;
+            let exists = |ts: &Vec<Value>, n: &str| ts.iter().any(|t| t["name"] == n);
+            let mut t = match &orig {
+                Some(o) => { let i = ts.iter().position(|t| t["name"] == o.as_str()).ok_or("no such template")?;
+                    if *o != name { if exists(ts, &name) { return Err("name already used".into()); } if used_template(sh, o) { return Err("template is used by a session".into()); } }
+                    ts[i].clone() }
+                None => { if exists(ts, &name) { return Err("name already used".into()); }
+                    let base = dt.as_deref().and_then(|d| ts.iter().find(|t| t["name"] == d)).or(ts.first()).ok_or("no base template")?;
+                    let mut b = json!({}); for k in ["command", "args", "advisor"] { if !base[k].is_null() { b[k] = base[k].clone(); } } b }
+            };
+            // prod127: a template is now (agent + model) + permission + 司令塔 + 慎重 + folder. Fields not sent leave the template as it is.
+            if ["agent", "model", "orch", "careful", "effort"].iter().any(|k| !req[k].is_null()) {
+                let pk = picks_of(&json!({"agent": req["agent"], "orch": req["orch"], "careful": req["careful"], "effort": req["effort"], "template": ""}))?.unwrap_or_default();
+                t = apply_picks(&snap, t, &pk)?;
+                if let Some(m) = pick(&req, "model")?.filter(|_| tagent(&t) == Agent::Claude) { let mut a: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(); strip_flag(&mut a, "--model"); a.push("--model".into()); a.push(m); t["args"] = a.into(); }
+            }
+            t["name"] = name.clone().into();
+            match pm { Some(m) => t["permission_mode"] = m.into(), None => { t.as_object_mut().map(|o| o.remove("permission_mode")); } }
+            match &cwd { Some(d) => t["cwd"] = d.as_str().into(), None => { t.as_object_mut().map(|o| o.remove("cwd")); } }
+            // edit in place: the list order decides the default when default_template is unset
+            match &orig { Some(o) => { if let Some(i) = ts.iter().position(|x| x["name"] == o.as_str()) { ts[i] = t; } if dt.as_deref() == Some(o.as_str()) && *o != name { c["default_template"] = name.into(); } } None => ts.push(t) }
+            save_cfg(&c); Ok(json!({})) }
+        "remote_tpl_del" => { let mut c = load_cfg(); let name = req["name"].as_str().ok_or("name")?.to_string();
+            if used_template(sh, &name) { return Err("template is used by a session".into()); }
+            let ts = c["templates"].as_array_mut().ok_or("no templates")?;
+            if ts.len() <= 1 { return Err("the last template cannot be deleted".into()); }
+            let i = ts.iter().position(|t| t["name"] == name.as_str()).ok_or("no such template")?; ts.remove(i);
+            if c["default_template"] == name.as_str() { if let Some(o) = c.as_object_mut() { o.remove("default_template"); } }
+            save_cfg(&c); Ok(json!({})) }
+        "remote_pair" => remote().pair(),
+        "remote_revoke" => { if remote().auth.revoke(id("id")) { Ok(remote_status()) } else { Err("no such device".into()) } }
         "usage" => { let v = usage_now(sh); sh.lock().unwrap().usage = v.clone(); Ok(v) }
         "status" => { let st = sh.lock().unwrap(); Ok(json!({"awake": st.awake, "sessions": st.sessions.len(), "advisor_supported": st.advisor_supported, "pid": std::process::id()})) }
         "shutdown" => { sh.lock().unwrap().quit = true; Ok(json!({})) }
@@ -651,11 +933,15 @@ fn subscribe(sh: &Shared, mut f: std::fs::File) {
 fn main() {
     let sh: Shared = Arc::new(Mutex::new(State { sessions: BTreeMap::new(), terms: BTreeMap::new(), subs: vec![], next: 1, awake: false, advisor_supported: None, quit: false, usage: Value::Null }));
     archive::set_spawn_hook(|cmd, flags| JOB.spawn_child(cmd, flags)); // prod25 R7: the summary / title `claude -p` child joins the agent job like every other child
-    let _ = std::fs::write(proto::data_dir().join("ui_token"), ui_token()); // prod33: only the local UI reads this
+    // prod33: only the local UI reads this. prod133: skip it when another host already owns the pipe - a second launch (autostart, double click) exits at
+    // `serve` below, but would first overwrite the running host's token, so bypassPermissions from the phone / UI was refused until the next restart.
+    if proto::connect().is_err() { let _ = std::fs::write(proto::data_dir().join("ui_token"), ui_token()); }
     if !cfg_path().exists() { save_cfg(&default_config()); }
     // one-time: "gilt" was the OLD default (written into every config); the new default is "hachiware". A later explicit choice stores theme_v=2 and is kept.
     { let mut c = load_cfg(); if c["theme_v"].is_null() && !c["theme"].is_null() { /* no theme key = unset = the UI default (dot) */ if c["theme"].as_str().unwrap_or("gilt") == "gilt" { c["theme"] = "hachiware".into(); } c["theme_v"] = 2.into(); save_cfg(&c); } }
     { let n = archive::mask_existing(&proto::data_dir()); if n > 0 { eprintln!("3.16: masked secrets in {n} old archive line(s)"); } } // 3.16
+    // prod115: autostart on => the phone server comes up with the host (and the Run entry follows this exe if it moved)
+    { let mut c = load_cfg(); if c["remote"]["autostart"] == true { c["remote"]["enabled"] = true.into(); save_cfg(&c); if let Err(e) = autostart_set(true) { eprintln!("{e}"); } } }
     restore_sessions(&sh); // 3.11
     // Does this claude have --advisor? (probe once; absent => omitted and noted on the session)
     { let sh = sh.clone(); std::thread::spawn(move || {
@@ -690,7 +976,63 @@ fn main() {
         std::thread::sleep(Duration::from_secs(30)); } }); }
     // quit watcher
     { let sh = sh.clone(); std::thread::spawn(move || loop { if sh.lock().unwrap().quit { std::thread::sleep(Duration::from_millis(200)); std::process::exit(0); } std::thread::sleep(Duration::from_millis(100)); }); }
+    // prod104: start / keep the phone link in line with the config (Tailscale may come up after the host; disabling stops the listener)
+    std::thread::spawn(|| loop { remote_apply(); std::thread::sleep(Duration::from_secs(10)); });
     eprintln!("hachiware-host listening on {}", proto::pipe_name());
     let sh2 = sh.clone();
     if let Err(e) = proto::serve(move |f| handle(&sh2, f)) { eprintln!("cannot serve (already running?): {e}"); std::process::exit(2); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pk(agent: Option<&str>, orch: Option<bool>, careful: Option<bool>) -> Picks { Picks { agent: agent.map(String::from), orch, careful, effort: None } }
+    fn args(t: &Value) -> Vec<String> { t["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect() }
+    #[test] fn picks_mode_only_when_the_new_fields_are_used() {
+        assert!(picks_of(&json!({"cmd":"new","template":"標準","permission_mode":"default"})).unwrap().is_none(), "the older shape is untouched");
+        assert!(picks_of(&json!({"cmd":"new","agent":"opencode"})).unwrap().is_none(), "an agent alone still maps to its own template");
+        assert!(picks_of(&json!({"cmd":"new","agent":"claude","model":"opus"})).unwrap().is_none());
+        let p = picks_of(&json!({"cmd":"new","agent":"orchestrator","orch":false})).unwrap().unwrap(); assert_eq!((p.agent.as_deref(), p.orch), (Some("claude"), Some(true)), "the old agent name wins over a contradicting flag");
+        assert!(picks_of(&json!({"orch":"yes"})).is_err() && picks_of(&json!({"agent":"gpt","orch":false})).is_err());
+        assert!(picks_of(&json!({"agent":"codex","template":"標準"})).unwrap().is_some());
+    }
+    #[test] fn picks_are_independent_of_the_template() {
+        let cfg = default_config(); let std = cfg["templates"][0].clone(); let careful = cfg["templates"][3].clone();
+        // 司令塔 + Opus-capable Claude from the plain template; the permission is not part of the launch (it is its own pick)
+        let t = apply_picks(&cfg, std.clone(), &pk(None, Some(true), None)).unwrap();
+        assert_eq!(t["orchestrate"], true); assert!(arg_val(&args(&t), "--append-system-prompt").is_some()); assert_eq!(arg_val(&args(&t), "--model").as_deref(), Some("sonnet"));
+        // and back: the same template without 司令塔 drops the standing instructions
+        let t2 = apply_picks(&cfg, t, &pk(None, Some(false), None)).unwrap(); assert!(t2["orchestrate"].is_null() && arg_val(&args(&t2), "--append-system-prompt").is_none());
+        // 慎重 is a switch of its own, on any Claude template
+        let t = apply_picks(&cfg, std.clone(), &pk(None, None, Some(true))).unwrap(); assert_eq!(arg_val(&args(&t), "--effort").as_deref(), Some("medium"));
+        let t = apply_picks(&cfg, careful, &pk(None, None, Some(false))).unwrap(); assert!(arg_val(&args(&t), "--effort").is_none());
+        // a template carrying its own effort / model is left alone by an edit that only says "not 慎重"
+        let mut hi = std.clone(); hi["args"] = json!(["--model", "haiku", "--effort", "high"]);
+        let t = apply_picks(&cfg, hi, &pk(Some("claude"), Some(false), Some(false))).unwrap(); assert_eq!(args(&t), vec!["--model", "haiku", "--effort", "high"]);
+        // OpenCode from a Claude template: the whole launch is OpenCode's own; the old model / advisor / permission do not leak; the folder is kept
+        let mut bypass = cfg["templates"][2].clone(); bypass["cwd"] = "D:/w".into();
+        let t = apply_picks(&cfg, bypass, &pk(Some("opencode"), Some(false), Some(false))).unwrap();
+        assert_eq!(tagent(&t), Agent::OpenCode); assert!(t["permission_mode"].is_null() && t["advisor"].is_null() && t["cwd"] == "D:/w", "{t}");
+        assert_eq!(arg_val(&args(&t), "--model").as_deref(), Some(hachiware::agents::OPENCODE_DEFAULT_MODEL));
+        // 司令塔 / 慎重 mean nothing outside Claude: refused, not silently dropped
+        assert!(apply_picks(&cfg, std.clone(), &pk(Some("codex"), Some(true), None)).is_err() && apply_picks(&cfg, std.clone(), &pk(Some("antigravity"), None, Some(true))).is_err());
+        // an OpenCode template switched to Claude becomes the standard Claude launch
+        let t = apply_picks(&cfg, opencode_builtin(), &pk(Some("claude"), Some(false), None)).unwrap(); assert_eq!(tagent(&t), Agent::Claude); assert_eq!(arg_val(&args(&t), "--model").as_deref(), Some("sonnet"));
+    }
+    #[test] fn effort_pick_covers_the_whole_claude_range() {
+        let cfg = default_config(); let std = cfg["templates"][0].clone(); let careful = cfg["templates"][3].clone();
+        let with = |t: &Value, e: &str| apply_picks(&cfg, t.clone(), &Picks { effort: Some(e.into()), ..Default::default() });
+        for e in ["low", "medium", "high", "xhigh", "max"] { let t = with(&std, e).unwrap(); let a: Vec<String> = t["args"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect(); assert_eq!(arg_val(&a, "--effort").as_deref(), Some(e)); assert_eq!(a.iter().filter(|x| *x == "--effort").count(), 1, "replaced, not doubled"); assert_eq!(template_pick(&t, "default")["effort"], e); }
+        let t = with(&careful, "").unwrap(); assert!(!t["args"].to_string().contains("--effort"), "an empty pick drops the template's own effort");
+        assert!(picks_of(&json!({"effort":"extra"})).is_err() && picks_of(&json!({"effort":"max"})).unwrap().is_some() && pick(&json!({"effort":"xhigh"}), "effort").unwrap().as_deref() == Some("xhigh") && pick(&json!({"effort":""}), "effort").unwrap().is_none());
+        assert!(with(&opencode_builtin(), "max").is_err() && with(&opencode_builtin(), "").is_ok(), "effort means nothing outside Claude: not silently dropped");
+    }
+    #[test] fn a_preset_reports_the_three_picks_it_stands_for() {
+        let cfg = default_config(); let ts = cfg["templates"].as_array().unwrap();
+        assert_eq!(template_pick(&ts[0], "default"), json!({"agent":"claude","model":"sonnet","permission_mode":"default","orch":false,"careful":false,"effort":""}));
+        assert_eq!(template_pick(&ts[2], "default")["permission_mode"], "bypassPermissions");
+        assert_eq!(template_pick(&ts[3], "default")["careful"], true);
+        assert_eq!(template_pick(&orchestrator_builtin(), "acceptEdits"), json!({"agent":"claude","model":"sonnet","permission_mode":"acceptEdits","orch":true,"careful":false,"effort":""}));
+        let o = template_pick(&opencode_builtin(), "default"); assert_eq!((o["agent"].as_str(), o["model"].as_str(), o["orch"].as_bool()), (Some("opencode"), Some(""), Some(false)));
+    }
 }

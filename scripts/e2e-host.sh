@@ -231,6 +231,25 @@ chk resume-session-live "$(RC req '{"cmd":"list"}')" '"state":"waiting"'
 chk resume-second-resume-refused "$(RC req "{\"cmd\":\"resume\",\"sid\":$RS}")" '"ok":false'
 RC req "{\"cmd\":\"send\",\"sid\":$RS,\"text\":\"after resume\"}" >/dev/null; sleep 1.5
 chk resume-works-as-normal-session "$(RC watch 1 | grep -a 'after resume' | grep -ac '"type":"result"\|受け取った指示')" '^[1-9]'
+# --- prod127: the independent picks (agent+model / permission / 司令塔 / 慎重) applied on top of a template, kept for resume
+pj(){ node -e 'const l=JSON.parse(require("fs").readFileSync(0,"utf8"));const s=l.sessions.find(x=>x.id==process.argv[1]);console.log(s?JSON.stringify([s.agent,s.orch,s.perm_mode,s.model,s.effort,s.state]):"none")' "$1"; }
+PS=$(RC req "{\"cmd\":\"new\",\"name\":\"picks\",\"template\":\"fake\",\"cwd\":\"$R/data-test-restore/work\",\"model\":\"opus\",\"permission_mode\":\"acceptEdits\",\"agent\":\"claude\",\"orch\":true,\"careful\":true}" | sid_of)
+chk picks-create-applies-all-four "$(RC req '{"cmd":"list"}' | pj $PS)" '\["claude",true,"acceptEdits","opus","medium","waiting"\]'
+RC req "{\"cmd\":\"send\",\"sid\":$PS,\"text\":\"picks first turn\"}" >/dev/null; sleep 1.5
+chk picks-launch-persisted "$(cat "$RH/sessions.json")" '"launch"'
+RC req "{\"cmd\":\"kill\",\"sid\":$PS}" >/dev/null; sleep 1
+RC req "{\"cmd\":\"resume\",\"sid\":$PS}" | grep -q '"ok":true' && echo "PASS picks-resume-ok" || { echo "FAIL picks-resume-ok"; fail=1; }
+sleep 1
+chk picks-resume-keeps-司令塔-and-modes "$(RC req '{"cmd":"list"}' | pj $PS)" '\["claude",true,"acceptEdits","opus","medium","waiting"\]'
+# the same template without picks is untouched, and the old agent-only shape still maps to its own template
+PN=$(RC req "{\"cmd\":\"new\",\"name\":\"plain\",\"template\":\"fake\",\"cwd\":\"$R/data-test-restore/work\"}" | sid_of)
+chk picks-absent-leaves-template "$(RC req '{"cmd":"list"}' | pj $PN)" '\["claude",false,'
+# 司令塔 / 慎重 outside Claude are refused rather than dropped; a bad agent / non-bool flag is refused
+chk picks-orch-needs-claude "$(RC req "{\"cmd\":\"new\",\"template\":\"fake\",\"cwd\":\"$R/data-test-restore/work\",\"agent\":\"codex\",\"orch\":true}")" '"ok":false'
+chk picks-bad-agent-refused "$(RC req "{\"cmd\":\"new\",\"template\":\"fake\",\"agent\":\"gpt\",\"orch\":false}")" '"ok":false'
+chk picks-bad-flag-refused "$(RC req "{\"cmd\":\"new\",\"template\":\"fake\",\"orch\":\"yes\"}")" '"ok":false'
+chk picks-choices-offer-agents-and-pick "$(RC req '{"cmd":"remote_choices"}')" '"agents":\[{"id":"claude".*"pick":{"agent":"claude"'
+chk picks-full-auto-needs-the-ui-token "$(RC req "{\"cmd\":\"new\",\"template\":\"fake\",\"cwd\":\"$R/data-test-restore/work\",\"permission_mode\":\"bypassPermissions\",\"orch\":false}")" '"ok":false'
 # prod25 R8: a secret typed into a session never reaches history/<id>.jsonl in the clear
 RC req "{\"cmd\":\"send\",\"sid\":$RS,\"text\":\"my key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123 end\"}" >/dev/null; sleep 1.5
 chk r8-history-file-written "$(cat "$RH/history/$RS.jsonl")" 'my key'
@@ -434,7 +453,9 @@ SX=$($C req '{"cmd":"new","template":"fake","model":"opus","effort":"high"}' | s
 chk model-explicit-beats-template "$(has $SX '"model":"opus"' '"effort":"high"' '"run_model":"opus"' '"run_effort":"high"')" '^1$'
 chk model-passed-to-claude "$($C watch 1 | grep -a "\"sid\":$SX" | grep -ac '"model":"opus"')" '^[1-9]'
 chk model-invalid-rejected "$($C req '{"cmd":"new","template":"fake","model":"gpt-9"}')" '"ok":false'
-chk effort-invalid-rejected "$($C req '{"cmd":"session_set","sid":1,"effort":"max"}')" '"ok":false'
+chk effort-invalid-rejected "$($C req '{"cmd":"session_set","sid":1,"effort":"extreme"}')" '"ok":false'
+chk effort-max-accepted-prod130 "$($C req '{"cmd":"session_set","sid":1,"effort":"max"}')" '"ok":true'
+chk effort-xhigh-accepted-prod130 "$($C req '{"cmd":"session_set","sid":1,"effort":"xhigh"}')" '"ok":true'
 $C req "{\"cmd\":\"session_set\",\"sid\":$SX,\"model\":\"haiku\"}" >/dev/null
 chk session-set-pending-until-restart "$(has $SX '"model":"haiku"' '"effort":"high"' '"run_model":"opus"')" '^1$'
 # prod27: permission mode + working folder picks (same pending-until-restart rule; bypassPermissions is never settable over the pipe)
