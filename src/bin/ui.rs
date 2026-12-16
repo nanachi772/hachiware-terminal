@@ -247,7 +247,7 @@ fn chat_event(m: &mut Model, sid: u32, v: &Value) {
         "result" => {
             s.partial.clear();
             if v["is_error"] == true { s.blocks.push(Blk::Info(format!("エラー: {}", jstr(&v["result"])), true)); }
-            else { s.blocks.push(Blk::Info(format!("完了 ({} ms)", v["duration_ms"]), false)); }
+            else { s.blocks.push(Blk::Info(format!("{} ms", v["duration_ms"]), false)); }
         }
         _ => {}
     }
@@ -605,6 +605,7 @@ const IC_MAX: [&str; 7] = ["XXXXXXX", "X.....X", "X.....X", "X.....X", "X.....X"
 const IC_RESTORE: [&str; 7] = ["..XXXXX", "..X...X", "XXXXX.X", "X...XXX", "X...X..", "X...X..", "XXXXX.."];
 const IC_MIC: [&str; 7] = ["..XXX..", "..XXX..", "..XXX..", "X.XXX.X", ".XXXXX.", "...X...", "..XXX.."]; // prod60: a microphone (capsule, cradle, stem, base)
 const IC_STOP: [&str; 7] = [".......", ".XXXXX.", ".XXXXX.", ".XXXXX.", ".XXXXX.", ".XXXXX.", "......."];
+const IC_FIND: [&str; 7] = [".XXX...", "X...X..", "X...X..", "X...X..", ".XXX...", "....X..", ".....X."]; // prod136: the find row
 const IC_SLIDERS: [&str; 7] = ["XX.XXXX", ".......", ".......", "XXXXX.X", ".......", ".......", "X.XXXXX"]; // prod134: the pick door (model / permission / orchestrator are chosen before it starts)
 const IC_ORCH: [&str; 7] = ["..XXX..", "..XXX..", "...X...", "XXXXXXX", "X..X..X", "XX.X.XX", "XX.X.XX"]; // prod134: a conductor box above three workers = the 司令塔
 const IC_KEYS: [&str; 7] = [".......", "XXXXXXX", "X.X.X.X", "XXXXXXX", "X.....X", "XXXXXXX", "......."]; // prod134: a keyboard (the key bindings)
@@ -644,6 +645,9 @@ fn tip_text(a: &Act, m: &Model) -> Option<String> {
         Act::ArchSidePick(i) => m.arch_items.get(*i).map(|r| format!("{}（{}）\n{}", hachiware::mask::mask(&jstr(&r["title"])), jstr(&r["ended"]), hachiware::mask::mask(&jstr(&r["cwd"])))), // prod39: the row is short, the hover carries the whole title and folder
         Act::Mic => Some(mic_tip(m.mic, voice_kind(&m.cfg)).to_string()),
         Act::NoticeCopy => Some("クリックでコピー".into()),
+        Act::PickPerm(_, o) => Some(format!("権限モード: {}", perm_label(o))),
+        Act::PickModel(_, o) => Some(format!("モデル: {o}")),
+        Act::PickEffort(_, o) => Some(format!("エフォート: {o}")),
         Act::NewOrchTog => Some(format!("司令塔: {}（作業ごとに振り分ける。Claude のみ）", if m.np.orch { "オン" } else { "オフ" })),
         Act::NewPerm(k) => Some(format!("自動設定: {}", perm_label(PERM_PICKS[(*k).min(PERM_PICKS.len() - 1)]))),
         Act::NewMk(k) => Some(format!("モデル: {}", NEW_MODELS[(*k).min(NEW_MODELS.len() - 1)].0)),
@@ -1587,7 +1591,7 @@ impl Frame<'_> {
             }
             if ids.len() > shown { self.line(&format!("ほか {} 件", ids.len() - shown), &g.mono_s, rect(x + 14.0, top + shown as f32 * (BOARD_CARD_H + 8.0) + 4.0, x + BOARD_COL_W - 10.0, top + shown as f32 * (BOARD_CARD_H + 8.0) + 20.0), th.dim); }
         }
-        if m.sessions.is_empty() { self.line("セッションがありません（＋ で新規）", &g.ui_s, rect(BOARD_PAD + 14.0, yc0 + BOARD_HEAD + 8.0, BOARD_PAD + 14.0 + 240.0, yc0 + BOARD_HEAD + 28.0), th.dim); }
+        if m.sessions.is_empty() { self.line("セッションがありません", &g.ui_s, rect(BOARD_PAD + 14.0, yc0 + BOARD_HEAD + 8.0, BOARD_PAD + 14.0 + 240.0, yc0 + BOARD_HEAD + 28.0), th.dim); }
         self.rt.PopAxisAlignedClip();
         let mut k = h0; while k < self.hits.len() { let hr = &mut self.hits[k].r; hr.left = hr.left.max(0.0); hr.right = hr.right.min(w); if hr.right <= hr.left { self.hits.remove(k); } else { k += 1; } } // a card cut by the screen edge is clickable only where it shows
         if max > 0.0 { // where the view sits in the board (a thin track + thumb under the lanes)
@@ -1696,7 +1700,7 @@ impl Frame<'_> {
         let r = rect(12.0, h - 134.0 - ph, SIDEBAR_W - 12.0, h - 134.0);
         self.fill(r, th.bg); self.dotrect(r, if copied { th.text } else { th.soft });
         self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); self.text(&l, r.left + 10.0, r.top + 8.0, th.text);
-        if copied { self.line("コピーしました", &g.mono_s, rect(r.left + 10.0, r.bottom - 22.0, r.right - 10.0, r.bottom - 6.0), th.dim); }
+        if copied { self.pxgrid(&IC_CHECK, r.left + 10.0, r.bottom - 22.0, 2.0, 2.0, th.ring); } // prod136: copied = a check, not a word
         self.rt.PopAxisAlignedClip();
         let tx = SIDEBAR_W - 16.0 - 33.0; // the tail points at the cat's head
         self.fill(rect(tx - 14.0, r.bottom - 2.0, tx + 14.0, r.bottom + 2.0), th.bg);
@@ -1935,23 +1939,22 @@ impl Frame<'_> {
         } else {
             vec![("モデル", s.model.clone(), MODEL_PICKS.iter().map(|o| (o.to_string(), Act::PickModel(s.id, *o))).collect())]
         };
-        let rows: usize = groups.iter().map(|g| g.2.len() + 1).sum();
-        let pend = pend_start(s);
-        let ph = 10.0 + rh * rows as f32 + 4.0 * groups.len() as f32 + 48.0;
+        let pend = pend_start(s); let (cw, rh) = (40.0f32, 34.0f32);
+        let ph = 10.0 + rh + 4.0 + 48.0;
         let x0 = (br.right - mw).max(SIDEBAR_W + 8.0); let y0 = (br.top - 6.0 - ph).max(BAR_H + 4.0); // the cell is in the band at the bottom, so the menu opens upward
         let pr = rect(x0, y0, x0 + mw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
-        let mut y = y0 + 8.0;
-        for (title, cur, opts) in groups {
-            self.line(title, &g.mono_s, rect(x0 + 14.0, y, x0 + mw - 10.0, y + rh), th.dim); y += rh - 4.0;
-            for (label, act) in opts {
-                let val = match &act { Act::PickModel(_, o) | Act::PickEffort(_, o) | Act::PickPerm(_, o) => o.to_string(), _ => String::new() };
-                let rr = rect(x0 + 8.0, y, x0 + mw - 8.0, y + rh); let on = cur == val;
-                self.line(&format!("{} {}", if on { "●" } else { "○" }, label), &g.ui_s, rect(rr.left + 10.0, rr.top + 3.0, rr.right, rr.bottom), if on { th.text } else { th.soft });
+        let y = y0 + 8.0;
+        // prod136: icons only (the hover names each); the chosen one is framed
+        for (_, cur, opts) in groups {
+            for (k, (_, act)) in opts.into_iter().enumerate() {
+                let val = match &act { Act::PickModel(_, o) | Act::PickEffort(_, o) | Act::PickPerm(_, o) => o.to_string(), _ => String::new() }; let on = cur == val;
+                let rr = rect(x0 + 12.0 + cw * k as f32, y, x0 + 12.0 + cw * (k + 1) as f32 - 4.0, y + rh - 4.0); let (cx, cy) = ((rr.left + rr.right) / 2.0, (rr.top + rr.bottom) / 2.0); let c = if on { th.text } else { th.dim };
+                match &act { Act::PickPerm(_, o) => self.px_icon(Self::perm_icon(o), cx, cy, c), Act::PickModel(_, o) => self.px_icon(Self::model_icon("claude", o), cx, cy, c), Act::PickEffort(_, o) => self.effort5(cx, cy, EFFORT_PICKS.iter().position(|e| e == o).map_or(0, |i| i + 1), c), _ => {} }
                 if on { self.dotrect(rr, th.text); }
-                self.hits.push(Hit { r: rr, a: act }); y += rh;
+                self.hits.push(Hit { r: rr, a: act });
             }
-            y += 4.0;
         }
+        let y = y + rh + 4.0;
         self.line("選んだ値は次回の起動・再開から効きます", &g.mono_s, rect(x0 + 14.0, y, x0 + mw - 6.0, y + 20.0), th.dim);
         if pend { self.line("（起動中の分はそのままです）", &g.mono_s, rect(x0 + 14.0, y + 16.0, x0 + mw - 6.0, y + 36.0), th.dim); }
         self.hits.push(Hit { r: pr, a: Act::Nop });
@@ -2126,7 +2129,8 @@ impl Frame<'_> {
         // so this area is just the list + its label row; rows start earlier, which pays most of the bar's height back.
         if m.board { self.draw_board(m, w, h); } else {
         self.fill(rect(0.0, BAR_H + 1.0, SIDEBAR_W, h), th.side);
-        self.line(if m.connected { "SESSIONS" } else { "ホスト未接続…" }, &g.mono_s, rect(18.0, BAR_H + 8.0, 160.0, BAR_H + 24.0), if m.connected { th.dim } else { th.bad });
+        self.line("SESSIONS", &g.mono_s, rect(18.0, BAR_H + 8.0, 160.0, BAR_H + 24.0), if m.connected { th.dim } else { th.bad });
+        if !m.connected { self.lamp(Kind::Error, 0, 110.0, BAR_H + 16.0, 2.0, th.bad); } // prod136: no host = a red error lamp after the heading (was the words "ホスト未接続…")
         self.button("＋ 新規", rect(SIDEBAR_W - 86.0, BAR_H + 4.0, SIDEBAR_W - 16.0, BAR_H + 28.0), th.acc, false, Act::New);
         self.button("＋ 選ぶ", if th.dot { rect(SIDEBAR_W - 178.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0) } else { rect(SIDEBAR_W - 142.0, BAR_H + 4.0, SIDEBAR_W - 90.0, BAR_H + 28.0) }, th.acc, false, Act::AgentMenu); // prod124 / prod127: the door of the model / permission / 司令塔 picker
         if !th.dot { self.button("司令塔", rect(SIDEBAR_W - 202.0, BAR_H + 4.0, SIDEBAR_W - 146.0, BAR_H + 28.0), th.acc, false, Act::NewOrch); } // prod120 (the dot look has its own door in the list foot)
@@ -2211,7 +2215,7 @@ impl Frame<'_> {
         // a row cut by the viewport edge must not be clickable in the part that is clipped away
         let mut k = h0; while k < self.hits.len() { let hr = &mut self.hits[k].r; hr.top = hr.top.max(top0); hr.bottom = hr.bottom.min(vb); if hr.bottom <= hr.top { self.hits.remove(k); } else { k += 1; } }
         let y = top0 + ROW_H * m.sessions.len() as f32 + arch_side_h(m); // unscrolled end of everything below the header: side_foot's "+" card and the mascot's room test use it (prod39: the archive section counts too)
-        if m.sessions.is_empty() && !m.arch_open { self.line("「＋ 新規」でセッションを作成", &g.ui_s, rect(18.0, BAR_H + 50.0, SIDEBAR_W - 10.0, BAR_H + 70.0), th.dim); } // while the archive is open its section takes this place
+        // prod136: no empty-state hint here - it sat under the door icons that the sidebar foot draws in the same place, and named a "＋ 新規" label that no longer exists (the doors are icons; the hover names them)
         // 3.8 / prod21 usage (local aggregate from the host): two gauges, no token figures on the face.
         // Shown only when the session list leaves room; the exact numbers live in the hover tooltip.
         let ug = usage_gauges(&m.usage);
@@ -2318,7 +2322,7 @@ impl Frame<'_> {
         for (i, t) in s.queue.iter().take(shown).enumerate() {
             let y = ir.top - 6.0 - 24.0 * (shown - i) as f32;
             self.line(&format!("{}. {}", i + 1, t.replace('\n', " ")), &g.mono_s, rect(colx + 8.0, y, colx + colw - 40.0, y + 20.0), th.soft);
-            self.line("×", &g.ui_b, rect(colx + colw - 28.0, y, colx + colw - 8.0, y + 20.0), th.dim);
+            self.px_icon(&IC_X, colx + colw - 18.0, y + 10.0, th.dim); // prod136: the cancel x is the pixel icon in every look
             self.hits.push(Hit { r: rect(colx + colw - 34.0, y - 2.0, colx + colw, y + 22.0), a: Act::Unqueue(s.id, i) });
         }
         if s.queue.len() > shown { self.line(&format!("ほか {} 件", s.queue.len() - shown), &g.mono_s, rect(colx + 8.0, ir.top - 6.0 - 24.0 * (shown + 1) as f32, colx + colw, ir.top - 6.0 - 24.0 * shown as f32), th.dim); }
@@ -2334,7 +2338,7 @@ impl Frame<'_> {
             let pr = rect(colx + 6.0, oy - ph, colx + colw - 6.0, oy);
             self.round(pr, th.panel, 8.0); self.outline(pr, th.acc, 8.0, 1.0);
             let fg = if field == 0 { th.acc } else { th.hair };
-            self.line("検索", &g.mono_s, rect(pr.left + 10.0, pr.top + 8.0, pr.left + 46.0, pr.top + 28.0), th.dim);
+            self.px_icon(&IC_FIND, pr.left + 27.0, pr.top + 18.0, th.dim); // prod136: icon, not the word
             let qf = rect(pr.left + 48.0, pr.top + 6.0, pr.right - 10.0, pr.top + 30.0);
             self.fill(qf, mix(th.bg, th.text, 0.05)); self.outline(qf, fg, 5.0, 1.0);
             if q.is_empty() { self.line("検索する文字列", &g.ui, rect(qf.left + 6.0, qf.top + 4.0, qf.right - 4.0, qf.bottom - 2.0), th.dim); }
@@ -2344,7 +2348,7 @@ impl Frame<'_> {
             let (bw1, bw2, bw3, bw4) = (40.0, 54.0, 54.0, 28.0);
             let bx4 = pr.right - 10.0; let bx3 = bx4 - bw4 - 6.0; let bx2 = bx3 - bw3 - 6.0; let bx1 = bx2 - bw2 - 6.0;
             let fg2 = if field == 1 { th.acc } else { th.hair };
-            self.line("置換", &g.mono_s, rect(pr.left + 10.0, pr.top + 40.0, pr.left + 46.0, pr.top + 60.0), th.dim);
+            self.px_icon(&IC_SWAP, pr.left + 27.0, pr.top + 50.0, th.dim);
             let rf = rect(pr.left + 48.0, pr.top + 38.0, bx1 - 6.0, pr.top + 62.0);
             self.fill(rf, mix(th.bg, th.text, 0.05)); self.outline(rf, fg2, 5.0, 1.0);
             if r.is_empty() { self.line("置換後の文字列", &g.ui, rect(rf.left + 6.0, rf.top + 4.0, rf.right - 4.0, rf.bottom - 2.0), th.dim); }
@@ -2442,7 +2446,7 @@ impl Frame<'_> {
                             Some(a) => self.line(if *a { if *always { "✔ 許可しました（今後も）" } else { "✔ 許可しました" } } else { "✖ 拒否しました" }, &g.ui_s, rect(x + 18.0, by + 6.0, x + 260.0, by + 26.0), if *a { th.ok } else { th.bad }),
                         }
                     }
-                    Blk::Info(_, err) => { let l = l.unwrap(); self.line("·", &g.mono_s, rect(x, y, x + 10.0, y + 14.0), th.dim); if let Blk::Info(t, _) = &s.blocks[it.idx] { self.sel_run(m, it.idx, t, l, x + 12.0, y, th.bg); } self.text(l, x + 12.0, y, if *err { th.bad } else { th.dim }); }
+                    Blk::Info(_, err) => { let l = l.unwrap(); let fin = matches!(&s.blocks[it.idx], Blk::Info(t, false) if t.strip_suffix(" ms").map_or(false, |n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))); if fin { self.pxgrid(&IC_CHECK, x - 2.0, y - 1.0, 2.0, 2.0, th.dim); } else { self.line("·", &g.mono_s, rect(x, y, x + 10.0, y + 14.0), th.dim); } if let Blk::Info(t, _) = &s.blocks[it.idx] { self.sel_run(m, it.idx, t, l, x + 12.0, y, th.bg); } self.text(l, x + 12.0, y, if *err { th.bad } else { th.dim }); }
                 }
             }
             y += it.h;
@@ -2526,8 +2530,9 @@ impl Frame<'_> {
                 // 3.17: the chosen command block is shown over the live screen (command, exit code, time, output); the shell keeps running underneath
                 if let Some((i, b)) = t.view.and_then(|i| t.blocks.get(i).map(|b| (i, b))) {
                     self.fill(area, th.panel);
-                    let (mark, col) = match b.exit { Some(0) => ("✔ 終了コード 0".to_string(), th.ok), Some(c) => (format!("✖ 終了コード {c}"), th.bad), None => ("終了コード不明".to_string(), th.dim) };
-                    self.line(&format!("ブロック {}/{}  {}  {}ms", i + 1, t.blocks.len(), mark, b.ms), &g.mono_s, rect(area.left + 8.0, area.top + 6.0, area.right - 8.0, area.top + 22.0), col);
+                    let (ic, col, code) = match b.exit { Some(0) => (&IC_CHECK, th.ok, String::new()), Some(c) => (&IC_X, th.bad, format!("  {c}")), None => (&IC_RING, th.dim, String::new()) }; // prod136: exit state = icon (check / x / ring), the code number only when it is not 0
+                    self.pxgrid(ic, area.left + 8.0, area.top + 6.0, 2.0, 2.0, col);
+                    self.line(&format!("{}/{}{}  {}ms", i + 1, t.blocks.len(), code, b.ms), &g.mono_s, rect(area.left + 26.0, area.top + 6.0, area.right - 8.0, area.top + 22.0), col);
                     self.line(&format!("❯ {}", b.cmd), &g.mono, rect(area.left + 8.0, area.top + 26.0, area.right - 8.0, area.top + 48.0), th.acc);
                     self.fill(rect(area.left + 8.0, area.top + 52.0, area.right - 8.0, area.top + 53.0), th.hair);
                     let ol = g.lay(&b.output, &g.tf, area.right - area.left - 20.0);

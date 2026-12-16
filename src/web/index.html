@@ -26,8 +26,8 @@ main{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:0 0 12px}
 .row:active{background:var(--card)}
 .row .t{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .s{color:var(--mut);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tag{display:inline-block;font-size:12px;font-weight:600;padding:1px 8px;margin-right:6px;color:var(--mut);background:var(--card2)}
-.tag.w{color:var(--acfg);background:var(--ac)}.tag.r{color:var(--bg);background:var(--fg)}
+.tag{display:inline-flex;vertical-align:middle;padding:1px 6px;margin-right:6px;color:var(--mut);background:var(--card2)}
+.tag svg{width:18px;height:18px}
 .msg{padding:10px 14px;white-space:pre-wrap;overflow-wrap:anywhere}
 .msg.u{background:var(--card);margin:10px 14px 0;padding:10px 12px}
 .msg.a{padding-top:12px}
@@ -78,10 +78,22 @@ form button:disabled{opacity:.4}
 .rw .row{flex:1;min-width:0}
 .more{min-width:48px;min-height:48px;font-size:22px;color:var(--mut);align-self:center}
 .hd{min-width:44px;min-height:44px;font-size:20px;color:var(--mut)}
+/* prod135: icons only (the PC's pixel icons); words live in aria-label / title, a long press on a phone shows the name as a toast */
+svg.px{display:block;shape-rendering:crispEdges;fill:currentColor}svg.px .d{opacity:.3}
+.back,.add,.hd,.more,.opt.ic,.act,.go,.btns button,form>button{display:inline-flex;align-items:center;justify-content:center}
+.go svg,.btns svg,form>button svg{width:28px;height:28px}
+.lp{display:inline-flex;vertical-align:middle;margin-right:8px;color:var(--fg)}.lp.ask{color:var(--warn)}.lp.done{color:var(--mut)}.lp.err{color:var(--bad)}
+svg.px.sm{display:inline-block;vertical-align:-3px;margin-right:6px;width:15px;height:15px}
+.perm b{display:flex;align-items:center;gap:8px}.perm b svg{width:21px;height:21px;color:var(--warn)}
+.btns .no{color:var(--bad)}
+.opt.ic{min-width:52px;padding:6px 10px}.opt.ic::before,.opt.ic.on::before{content:none}.opt.ic svg{width:24px;height:24px}.opt.ic svg[width="27"]{width:27px}
+.nf .go.armed,.sh .acts .armed{background:var(--bad);color:var(--bg)}
+.sh .acts{display:flex;gap:8px;border-top:2px dotted var(--line);padding:6px 0}
+.sh .acts button{flex:1;width:auto;min-height:52px;padding:0;border-top:0}.sh .acts svg{width:28px;height:28px}
+.gauge .gl svg{width:24px;height:24px}
 .ov{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:flex-end;z-index:10}
 .sh{background:var(--bg);width:100%;padding:8px 14px calc(8px + env(safe-area-inset-bottom));max-height:80dvh;overflow-y:auto;border-top:4px dotted var(--line)}
 .sh .ttl{color:var(--mut);font-size:13px;padding:8px 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sh button{display:block;width:100%;min-height:52px;text-align:left;padding:0 4px;border-top:2px dotted var(--line);font-size:16px}
 .sh button.bad{color:var(--bad)}
 .nf .go.del{background:var(--card2);color:var(--bad)}
 .sh input{width:100%;font:inherit;font-size:16px;color:inherit;background:var(--card);border:0;padding:10px 14px;min-height:48px;margin:6px 0 10px}
@@ -144,7 +156,8 @@ function applyChat(sid, v) {
     case "result": c.partial = ""; if (v.is_error) c.blocks.push({ k: "e", t: String(v.result || "") }); break;
   }
 }
-const state = (s) => s.state === "running" ? ["作業中", ""] : s.pending > 0 ? ["判断待ち", "w"] : s.state === "waiting" ? ["入力待ち", "r"] : ["終了", ""];
+const state = (s) => s.state === "running" ? ["run", "作業中"] : s.pending > 0 ? ["ask", "判断待ち"] : s.state === "waiting" ? ["wait", "入力待ち"] : ["done", "終了"]; // prod135: a lamp (shape + colour), the words only as its title
+const stLamp = (s) => { const [k, t] = state(s); return lamp(k, t); };
 
 // ---- connection
 let renderQueued = false, replaying = true;
@@ -168,13 +181,12 @@ function connect() {
 }
 
 // ---- views
-const header = (title, back, add, more) => el("header", {}, back ? el("button", { class: "back", "aria-label": "戻る", onclick: () => { location.hash = typeof back === "string" ? back : ""; } }, "‹") : null, el("h1", {}, title), add ? el("button", { class: "add", "aria-label": "新規", onclick: typeof add === "function" ? add : () => { location.hash = "new"; } }, "+") : null, more ? el("button", { class: "hd", "aria-label": "メニュー", onclick: more }, "⋯") : null, el("span", { class: "dot" + (S.live ? " on" : ""), title: S.live ? "接続中" : "切断" }));
+const header = (title, back, add, more) => el("header", {}, back ? ib("back", "戻る", { class: "back", onclick: () => { location.hash = typeof back === "string" ? back : ""; } }) : null, el("h1", {}, title), add ? ib("plus", "新規", { class: "add", onclick: typeof add === "function" ? add : () => { location.hash = "new"; } }) : null, more ? ib("dots", "メニュー", { class: "hd", onclick: more }) : null, el("span", { class: "dot" + (S.live ? " on" : ""), title: S.live ? "接続中" : "切断" }));
 function listView() {
   const rows = [...S.sessions.values()].sort((a, b) => ((b.pending > 0) - (a.pending > 0)) || (b.id - a.id)).map((s) => {
-    const [lbl, cls] = state(s);
-    return el("div", { class: "rw" }, el("button", { class: "row", onclick: () => { location.hash = "s" + s.id; } }, el("div", { class: "t" }, s.name || "(無題)"), el("div", { class: "s" }, el("span", { class: "tag " + cls }, lbl), s.cwd || "")), el("button", { class: "more", "aria-label": "操作", onclick: () => sessionSheet(s) }, "⋯"));
+    return el("div", { class: "rw" }, el("button", { class: "row", onclick: () => { location.hash = "s" + s.id; } }, el("div", { class: "t" }, s.name || "(無題)"), el("div", { class: "s" }, stLamp(s), s.cwd || "")), ib("dots", "操作", { class: "more", onclick: () => sessionSheet(s) }));
   });
-  return [header("HACHIWARE", false, true, () => openSheet("", [["司令塔を作る", () => { location.hash = "new/orch"; }], ["使用量", () => { location.hash = "usage"; }], ["テンプレート", () => { location.hash = "tpl"; }]])), el("main", {}, rows.length ? rows : el("div", { class: "center" }, S.live ? "セッションはありません" : "接続しています…"))];
+  return [header("HACHIWARE", false, true, () => openSheet("", [["orch", "司令塔を作る", () => { location.hash = "new/orch"; }], ["bars", "使用量", () => { location.hash = "usage"; }], ["tpl", "テンプレート", () => { location.hash = "tpl"; }]])), el("main", {}, rows.length ? rows : el("div", { class: "center" }, S.live ? "セッションはありません" : "接続しています…"))];
 }
 function answer(sid, rid, allow) { api("POST", "/api/answer", { sid, request_id: rid, allow }).then((r) => { if (!r.ok) toast(r.j.error || "送れませんでした"); }); }
 // ---- prod114: Markdown in the assistant's text (tables, ``` fences, `code`, **bold**, *italic*, # heading, - bullet). Built with createElement only (never innerHTML); unfinished markers stay literal.
@@ -190,11 +202,37 @@ function mdInline(t) {
 // a hidden textarea + execCommand("copy") does the same. The composer node is untouched (only focus is put back).
 // prod117: the copy button is a 7x7 pixel icon (the PC's IC_COPY / IC_CHECK grids); the words live in aria-label/title only
 const PX_COPY = ["XXXX...", "X..X...", "X.XXXXX", "X.X...X", "XXX...X", "..X...X", "..XXXXX"];
-function pxIcon(g) {
-  const ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg"); s.setAttribute("viewBox", "0 0 7 7"); s.setAttribute("aria-hidden", "true");
-  g.forEach((row, y) => [...row].forEach((ch, x) => { if (ch === "X") { const r = document.createElementNS(ns, "rect"); r.setAttribute("x", x); r.setAttribute("y", y); r.setAttribute("width", 1); r.setAttribute("height", 1); s.append(r); } }));
+function pxIcon(g, cls) {
+  const ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg"), w = Math.max(...g.map((r) => r.length)); s.setAttribute("viewBox", "0 0 " + w + " " + g.length); s.setAttribute("aria-hidden", "true"); s.setAttribute("class", "px" + (cls ? " " + cls : "")); s.setAttribute("width", w * 3); s.setAttribute("height", g.length * 3);
+  g.forEach((row, y) => [...row].forEach((ch, x) => { if (ch === "X" || ch === "D") { const r = document.createElementNS(ns, "rect"); r.setAttribute("x", x); r.setAttribute("y", y); r.setAttribute("width", 1); r.setAttribute("height", 1); if (ch === "D") r.setAttribute("class", "d"); s.append(r); } }));
   return s;
 }
+// prod135: the PC's icon vocabulary (ui.rs IC_*): same meaning = same picture
+const IC = {
+  back: ["...X...", "..X....", ".X.....", "XXXXXXX", ".X.....", "..X....", "...X..."], plus: ["...X...", "...X...", "...X...", "XXXXXXX", "...X...", "...X...", "...X..."],
+  dots: ["...X...", ".......", ".......", "...X...", ".......", ".......", "...X..."], up: ["...X...", "..XXX..", ".X.X.X.", "X..X..X", "...X...", "...X...", "...X..."],
+  check: [".......", "......X", ".....X.", "X...X..", ".X.X...", "..X....", "......."], x: ["X.....X", ".X...X.", "..X.X..", "...X...", "..X.X..", ".X...X.", "X.....X"],
+  box: ["XXXXXXX", "X.....X", "XXXXXXX", ".X...X.", ".X.X.X.", ".X...X.", ".XXXXX."], stop: [".......", ".XXXXX.", ".XXXXX.", ".XXXXX.", ".XXXXX.", ".XXXXX.", "......."],
+  clock: [".XXXXX.", "X..X..X", "X..X..X", "X..XXXX", "X.....X", "X.....X", ".XXXXX."], cal: ["X.X.X.X", "XXXXXXX", "X.....X", "X.X.X.X", "X.....X", "X.X.X.X", "XXXXXXX"],
+  orch: ["..XXX..", "..XXX..", "...X...", "XXXXXXX", "X..X..X", "XX.X.XX", "XX.X.XX"], shield: ["XXXXXXX", "X..X..X", "X..X..X", "XXXXXXX", ".X.X.X.", "..XXX..", "...X..."],
+  pen: ["....XX.", "...XXX.", "..XXX..", ".XXX...", "XXX....", "XX.....", "XXXXXX."], bolt: ["....XX.", "...XX..", "..XX...", ".XXXXX.", "...XX..", "..XX...", ".XX...."],
+  spark1: ["...X...", "...X...", "..XXX..", "XXXXXXX", "..XXX..", "...X...", "...X..."], spark2: ["X..X..X", ".X.X.X.", "..XXX..", "XXXXXXX", "..XXX..", ".X.X.X.", "X..X..X"],
+  angle: [".......", "..X.X..", ".X...X.", "X.....X", ".X...X.", "..X.X..", "......."], prompt: ["XX.....", ".XX....", "..XX...", ".XX....", "XX.....", ".......", "..XXXX."],
+  peak: ["...X...", "..XXX..", "..X.X..", ".XX.XX.", ".X...X.", "XX...XX", "X.....X"], ring: ["..XXX..", ".X...X.", "X..X..X", "X.XXX.X", "X..X..X", ".X...X.", "..XXX.."],
+  model: [".X.X.X.", "XXXXXXX", "X.....X", "X.XXX.X", "X.....X", "XXXXXXX", ".X.X.X."],
+  tag: [".XX.XX.", "...X...", "...X...", "...X...", "...X...", "...X...", ".XX.XX."], fork: ["X.....X", "X.....X", "X.....X", ".X...X.", "..XXX..", "...X...", "...X..."],
+  trash: ["..XXX..", "XXXXXXX", ".X.X.X.", ".X.X.X.", ".X.X.X.", ".X.X.X.", ".XXXXX."], bars: ["......X", "......X", "....X.X", "....X.X", "..X.X.X", "..X.X.X", "XXXXXXX"],
+  tpl: ["XXXXXX.", "X....X.", "X.XX.X.", "X....X.", "X.XX.X.", "X....X.", "XXXXXX."], plan: ["XXXXXXX", "X.....X", "X.XXX.X", "X.....X", "X.XXX.X", "X.....X", "XXXXXXX"], one: [".......", ".......", "..XXX..", "..XXX..", "..XXX..", ".......", "......."],
+};
+const LAMP = { run: [".XXX.", "XXXXX", "XXXXX", "XXXXX", ".XXX."], wait: ["..X..", ".X.X.", "X...X", ".X.X.", "..X.."], ask: [".XXX.", "X...X", "....X", "..XX.", "..X..", ".....", "..X.."], done: [".XXX.", "X...X", "X...X", "X...X", ".XXX."], err: ["..X..", ".X.X.", ".X.X.", "X...X", "XXXXX"] };
+const lamp = (k, title) => el("span", { class: "lp " + k, title, role: "img", "aria-label": title }, pxIcon(LAMP[k]));
+const effIcon = (lv) => { const g = Array.from({ length: 7 }, () => ""); for (let r = 0; r < 7; r++) for (let c = 0; c < 9; c++) { const i = c >> 1, on = c % 2 === 0 && r >= 7 - (i + 3); g[r] += c % 2 ? "." : on ? (i < lv ? "X" : "D") : "."; } return g; };
+const permIc = (v) => v === "acceptEdits" ? IC.pen : v === "bypassPermissions" ? IC.bolt : v === "plan" ? IC.plan : v === "" ? IC.ring : IC.shield;
+const mkIc = (v) => v === "claude:sonnet" ? IC.spark1 : v === "claude:opus" ? IC.spark2 : /^opencode/.test(v) ? IC.angle : /^codex/.test(v) ? IC.prompt : /^antigravity/.test(v) ? IC.peak : IC.model;
+const effIc = (v, i) => v === "" ? IC.ring : effIcon(Math.max(1, EFF.indexOf(v) > 0 ? EFF.indexOf(v) : i));
+// a long press names a button (a phone has no hover); the click that ends the press is swallowed
+function hold(b, label) { let t = 0, fired = false; b.addEventListener("pointerdown", () => { fired = false; clearTimeout(t); t = setTimeout(() => { fired = true; toast(label); }, 550); }); for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => clearTimeout(t)); b.addEventListener("click", (e) => { if (fired) { e.stopImmediatePropagation(); e.preventDefault(); fired = false; } }, true); }
+const ib = (name, label, a) => { const b = el("button", { type: "button", "aria-label": label, title: label, ...(a || {}) }, pxIcon(IC[name])); hold(b, label); return b; };
 function copyLabel(btn, text, ok, g) { btn.replaceChildren(pxIcon(g)); btn.setAttribute("aria-label", text); btn.title = text; btn.classList.toggle("ok", ok); }
 function copyCode(text, btn) {
   const prev = document.activeElement;
@@ -241,11 +279,11 @@ function block(sid, b) {
   switch (b.k) {
     case "u": return el("div", { class: "msg u" }, b.t);
     case "a": return el("div", { class: "msg a md" }, ...mdRender(b.t));
-    case "e": return el("div", { class: "err" }, "エラー: " + b.t);
-    case "t": return el("details", { class: "tool" }, el("summary", {}, b.name + "  " + b.sum), el("pre", {}, b.res == null ? "(実行中)" : b.res.slice(0, 4000)));
+    case "e": return el("div", { class: "err" }, lamp("err", "エラー"), b.t);
+    case "t": return el("details", { class: "tool" }, el("summary", {}, b.name + "  " + b.sum), el("pre", {}, b.res == null ? lamp("run", "実行中") : b.res.slice(0, 4000)));
     case "p": return b.ans == null
-      ? el("div", { class: "perm" }, el("b", {}, "許可しますか: " + b.tool), el("code", {}, b.sum), el("div", { class: "btns" }, el("button", { onclick: () => answer(sid, b.rid, false) }, "拒否"), el("button", { class: "ok", onclick: () => answer(sid, b.rid, true) }, "許可")))
-      : el("div", { class: "perm done" }, (b.ans ? "許可: " : "拒否: ") + b.tool + "  " + b.sum);
+      ? el("div", { class: "perm" }, el("b", { title: "許可を求めています" }, pxIcon(IC.shield), b.tool), el("code", {}, b.sum), el("div", { class: "btns" }, ib("x", "拒否", { class: "no", onclick: () => answer(sid, b.rid, false) }), ib("check", "許可", { class: "ok", onclick: () => answer(sid, b.rid, true) })))
+      : el("div", { class: "perm done" }, el("span", { title: b.ans ? "許可" : "拒否", role: "img", "aria-label": b.ans ? "許可" : "拒否" }, pxIcon(b.ans ? IC.check : IC.x, "sm")), b.tool + "  " + b.sum);
   }
 }
 let draft = new Map();
@@ -277,27 +315,27 @@ function suggest(sid, ta) {
 // ---- overlay (outside #app, so a live update never wipes it)
 let ov = null;
 function closeSheet() { if (ov) { ov.remove(); ov = null; } }
-function openSheet(title, rows, body) {
+function openSheet(title, rows, body) { // rows: [icon, label, fn, cls, again]; a row with `again` needs a second press (the icon turns into a check on red)
   closeSheet();
-  const sh = el("div", { class: "sh" }, title ? el("div", { class: "ttl" }, title) : null, body || null, rows.map(([label, fn, cls, again]) => {
-    const b = el("button", { type: "button", class: cls || "" }, label); let armed = 0;
-    b.addEventListener("click", () => { if (again && !armed) { armed = 1; b.textContent = again; setTimeout(() => { armed = 0; b.textContent = label; }, 3000); return; } closeSheet(); fn(); });
+  const sh = el("div", { class: "sh" }, title ? el("div", { class: "ttl" }, title) : null, body || null, el("div", { class: "acts" }, rows.map(([ic, label, fn, cls, again]) => {
+    const b = ib(ic, label, { class: "act " + (cls || "") }); let armed = 0;
+    b.addEventListener("click", () => { if (again && !armed) { armed = 1; b.classList.add("armed"); b.replaceChildren(pxIcon(IC.check)); b.title = again; b.setAttribute("aria-label", again); setTimeout(() => { armed = 0; b.classList.remove("armed"); b.replaceChildren(pxIcon(IC[ic])); b.title = label; b.setAttribute("aria-label", label); }, 3000); return; } closeSheet(); fn(); });
     return b;
-  }), el("button", { type: "button", onclick: closeSheet }, "閉じる"));
+  })), el("div", { class: "acts" }, ib("x", "閉じる", { class: "act", onclick: closeSheet })));
   ov = el("div", { class: "ov", onclick: (e) => { if (e.target === ov) closeSheet(); } }, sh); document.body.append(ov);
 }
 async function op(path, body, ok) { const r = await api("POST", path, body); if (!r.ok) { toast(r.j.error || "できませんでした"); return r; } if (ok) ok(r.j); return r; }
 function renameSheet(s) {
   const inp = el("input", { maxlength: "40", "aria-label": "名前", value: s.name || "" });
-  openSheet("名前を変更", [["保存", () => { const n = inp.value.trim(); if (n) op("/api/rename", { sid: s.id, name: n }); }]], inp);
+  openSheet("名前を変更", [["check", "保存", () => { const n = inp.value.trim(); if (n) op("/api/rename", { sid: s.id, name: n }); }]], inp);
   setTimeout(() => inp.focus(), 50);
 }
 function sessionSheet(s) {
   openSheet(s.name || "(無題)", [
-    ["名前を変更", () => renameSheet(s)],
-    s.forkable ? ["分岐", () => op("/api/fork", { sid: s.id }, (j) => { if (j.sid) location.hash = "s" + j.sid; })] : null,
-    ["アーカイブ", () => op("/api/archive", { sid: s.id }), "bad", "もう一度押すと実行"],
-    s.state !== "done" ? ["終了", () => op("/api/end", { sid: s.id }), "bad", "もう一度押すと実行"] : null,
+    ["tag", "名前を変更", () => renameSheet(s)],
+    s.forkable ? ["fork", "分岐", () => op("/api/fork", { sid: s.id }, (j) => { if (j.sid) location.hash = "s" + j.sid; })] : null,
+    ["box", "アーカイブ", () => op("/api/archive", { sid: s.id }), "bad", "もう一度押すと実行"],
+    s.state !== "done" ? ["stop", "終了", () => op("/api/end", { sid: s.id }), "bad", "もう一度押すと実行"] : null,
   ].filter(Boolean));
 }
 
@@ -307,10 +345,10 @@ async function loadUsage() { if (!U || U.err) U = { busy: true }; const r = awai
 const clock = (e) => { const d = new Date(e * 1000), p = (n) => String(n).padStart(2, "0"), t = p(d.getHours()) + ":" + p(d.getMinutes()); return d.toDateString() === new Date().toDateString() ? t : (d.getMonth() + 1) + "/" + d.getDate() + " " + t; };
 const span = (sec) => sec >= 86400 ? Math.round(sec / 86400) + "日" : sec >= 3600 ? Math.round(sec / 3600) + "時間" : Math.max(1, Math.round(sec / 60)) + "分";
 function usageView() {
-  const g = (label, w) => { const pct = Math.max(0, w.pct), txt = pct < 0.5 ? "<1%" : Math.round(pct) + "%";
-    return el("div", { class: "gauge" }, el("div", { class: "gl" }, el("span", {}, label), el("span", { class: "gp" }, txt)), el("div", { class: "bar" }, el("i", { style: "width:" + Math.min(100, pct) + "%" })),
+  const g = (ic, label, w) => { const pct = Math.max(0, w.pct), txt = pct < 0.5 ? "<1%" : Math.round(pct) + "%";
+    return el("div", { class: "gauge" }, el("div", { class: "gl" }, el("span", { title: label, role: "img", "aria-label": label }, pxIcon(IC[ic])), el("span", { class: "gp" }, txt)), el("div", { class: "bar" }, el("i", { style: "width:" + Math.min(100, pct) + "%" })),
       el("div", { class: "gs" }, (w.reset ? "リセット " + clock(w.reset) : "") + (w.reaches && w.eta && U.at ? "　約" + span(Math.max(0, w.eta - U.at)) + "後に尽きる見込み" : ""))); };
-  return [header("使用量", true),el("main", {}, !U || U.busy ? el("div", { class: "center" }, "読み込んでいます…") : U.err ? el("div", { class: "center" }, U.err) : [g("5時間", U.w5), g("週間", U.w7)])];
+  return [header("使用量", true),el("main", {}, !U || U.busy ? el("div", { class: "center" }, "読み込んでいます…") : U.err ? el("div", { class: "center" }, U.err) : [g("clock", "5時間", U.w5), g("cal", "週間", U.w7)])];
 }
 setInterval(() => { if (S.view === "usage" && !document.hidden) loadUsage(); }, 60000);
 
@@ -324,23 +362,23 @@ const EFF = ["", "low", "medium", "high", "xhigh", "max"]; // "" = Claude Code's
 const mkOpts = (ch, cur) => { const o = ch.agents.flatMap((a) => a.models ? a.models.map((m) => [a.id + ":" + m.id, a.label + " " + m.label]) : [[a.id, a.label]]); if (cur && !o.some(([v]) => v === cur)) o.push([cur, "Claude " + cur.slice(cur.indexOf(":") + 1)]); return o; };
 const pickOf = (p) => ({ mk: p.agent === "claude" ? "claude:" + (p.model || "sonnet") : p.agent, perm: p.permission_mode, orch: !!p.orch, eff: p.effort || (p.careful ? "medium" : "") });
 const pickBody = (k) => { const i = k.mk.indexOf(":"), agent = i < 0 ? k.mk : k.mk.slice(0, i), model = i < 0 ? "" : k.mk.slice(i + 1); const cl = agent === "claude"; const b = { agent, orch: cl && k.orch }; if (cl) b.effort = k.eff; if (cl && (model === "sonnet" || model === "opus")) b.model = model; return b; }; // a template's own other model (haiku, a full id) is shown but never re-sent: the host leaves it as it is
-function pickTags(p) { const l = []; const [a, m] = pickOf(p).mk.split(":"); l.push(m ? "Claude " + m[0].toUpperCase() + m.slice(1) : ({ opencode: "OpenCode", codex: "Codex", antigravity: "Antigravity" })[a] || a); l.push(pmLabel[p.permission_mode] || p.permission_mode); if (p.orch) l.push("司令塔"); const e = pickOf(p).eff; if (e) l.push("effort " + e); return l.map((x) => el("span", { class: "tag" }, x)); }
+function pickTags(p) { const k = pickOf(p), l = []; const [a, m] = k.mk.split(":"); l.push([mkIc(k.mk), m ? "Claude " + m[0].toUpperCase() + m.slice(1) : ({ opencode: "OpenCode", codex: "Codex", antigravity: "Antigravity" })[a] || a]); l.push([permIc(p.permission_mode), pmLabel[p.permission_mode] || p.permission_mode]); if (p.orch) l.push([IC.orch, "司令塔"]); if (k.eff) l.push([effIc(k.eff, 1), "effort " + k.eff]); return l.map(([g, x]) => el("span", { class: "tag", title: x, role: "img", "aria-label": x }, pxIcon(g))); }
 // one axis = one label + one radio group (buttons, so the dot theme applies); the group carries the id, each option its value in data-v
 // a pick repaints its own group at once; only a pick that changes other groups (model, preset) redraws the form, keeping the scroll position
 const redrawKeep = () => { const m = document.querySelector("main"), t = m ? m.scrollTop : 0; render(true); const n = document.querySelector("main"); if (n) n.scrollTop = t; };
 function choice(id, label, opts, val, onpick, o = {}) {
   const g = el("div", { id, class: "grp" + (o.col ? " col" : ""), role: "radiogroup", "aria-label": label });
-  opts.forEach(([v, l]) => { const b = el("button", { type: "button", class: "opt" + (v === val ? " on" : ""), role: "radio", "aria-checked": v === val ? "true" : "false", "data-v": v, onclick: () => { g.querySelectorAll(".opt").forEach((x) => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-checked", on ? "true" : "false"); }); onpick(v); } }, l); if (o.off) b.disabled = true; g.append(b); });
+  opts.forEach(([v, l, ic]) => { const b = el("button", { type: "button", class: "opt" + (ic ? " ic" : "") + (v === val ? " on" : ""), role: "radio", "aria-checked": v === val ? "true" : "false", "data-v": v, onclick: () => { g.querySelectorAll(".opt").forEach((x) => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-checked", on ? "true" : "false"); }); onpick(v); } }, ic ? pxIcon(ic) : l); if (ic) { b.setAttribute("aria-label", l); b.title = l; hold(b, l); } if (o.off) b.disabled = true; g.append(b); });
   return [el("div", { class: "gl" }, label, o.hint ? el("i", {}, "　" + o.hint) : null), g];
 }
 function pickControls(ch, k, redraw, emptyPerm) {
   const cl = k.mk.split(":")[0] === "claude", hint = cl ? "" : "Claudeのみ";
-  const perms = [...(emptyPerm ? [["", "指定なし（既定に従う）"]] : []), ["default", "毎回確認"], ["acceptEdits", "編集は自動"], ...(k.perm === "plan" ? [["plan", "計画のみ"]] : []), ["bypassPermissions", "全部自動 ⚠"]];
-  const effs = (ch.efforts ? ["", ...ch.efforts.map((e) => e.id)] : EFF).map((e) => [e, e || "既定"]);
+  const perms = [...(emptyPerm ? [["", "指定なし（既定に従う）"]] : []), ["default", "毎回確認"], ["acceptEdits", "編集は自動"], ...(k.perm === "plan" ? [["plan", "計画のみ"]] : []), ["bypassPermissions", "全部自動 ⚠"]].map(([v, l]) => [v, l, permIc(v)]);
+  const effs = (ch.efforts ? ["", ...ch.efforts.map((e) => e.id)] : EFF).map((e, i) => [e, e || "既定", effIc(e, i)]);
   return [
-    ...choice("nf-orch", "司令塔", [["0", "通常"], ["1", "司令塔（作業ごとに振り分ける）"]], k.orch ? "1" : "0", (v) => { k.orch = v === "1"; }, { off: !cl, hint }),
+    ...choice("nf-orch", "司令塔", [["0", "通常", IC.one], ["1", "司令塔（作業ごとに振り分ける）", IC.orch]], k.orch ? "1" : "0", (v) => { k.orch = v === "1"; }, { off: !cl, hint }),
     ...choice("nf-perm", "自動設定（権限）", perms, k.perm, (v) => { k.perm = v; }),
-    ...choice("nf-model", "モデル", mkOpts(ch, k.mk), k.mk, (v) => { k.mk = v; if (v.split(":")[0] !== "claude") { k.orch = false; k.eff = ""; } redraw(); }),
+    ...choice("nf-model", "モデル", mkOpts(ch, k.mk).map(([v, l]) => [v, l, mkIc(v)]), k.mk, (v) => { k.mk = v; if (v.split(":")[0] !== "claude") { k.orch = false; k.eff = ""; } redraw(); }),
     ...choice("nf-eff", "エフォート", effs, k.eff, (v) => { k.eff = v; }, { off: !cl, hint: cl ? "既定 = 指定しない" : hint }),
   ];
 }
@@ -355,26 +393,26 @@ function tplFormView(key) {
   if (!tp.f || tp.f.key !== key) { const k = pickOf(cur ? cur.pick : { agent: "claude", model: "sonnet", permission_mode: "", orch: false, effort: "" }); k.perm = cur ? (cur.set_mode || "") : ""; tp.f = { key, name: cur ? cur.name : "", k, cwd: (cur && cur.cwd) || "", busy: false }; }
   const f = tp.f;
   const name = el("input", { id: "nf-name", maxlength: "40", "aria-label": "名前", value: f.name, oninput: (e) => { f.name = e.target.value; } });
-  const go = el("button", { class: "go", type: "submit" }, f.busy ? "保存しています…" : "保存"); go.disabled = f.busy;
+  const go = el("button", { class: "go", type: "submit", "aria-label": f.busy ? "保存しています" : "保存", title: "保存" }, pxIcon(f.busy ? IC.clock : IC.check)); hold(go, "保存"); go.disabled = f.busy;
   const done = () => { tp = null; location.hash = "tpl"; };
   const form = el("form", { class: "nf", onsubmit: async (e) => { e.preventDefault(); if (f.busy || !f.name.trim()) return; f.busy = true; go.disabled = true;
     const r = await api("POST", "/api/template", { orig: cur ? cur.name : undefined, name: f.name.trim(), permission_mode: f.k.perm, ...pickBody(f.k), cwd: f.cwd || undefined }); f.busy = false; go.disabled = false;
     if (r.ok) done(); else toast(({ "name already used": "同じ名前があります", "template is used by a session": "使用中のセッションがあります", "folder not offered": "選べないフォルダです" })[r.j.error] || r.j.error || "保存できませんでした"); } },
     el("label", { for: "nf-name" }, "名前"), name, ...pickControls(tp.ch, f.k, redrawKeep, true), ...choice("nf-cwd", "作業フォルダ", [["", "指定なし"], ...tp.ch.folders.map((d) => [d, leaf(d) + "　" + d])], f.cwd, (v) => { f.cwd = v; }, { col: true }), go);
-  if (cur) { const del = el("button", { class: "go del", type: "button" }, "削除"); let armed = 0;
-    del.addEventListener("click", async () => { if (!armed) { armed = 1; del.textContent = "もう一度押すと削除"; setTimeout(() => { armed = 0; del.textContent = "削除"; }, 3000); return; }
+  if (cur) { const del = ib("trash", "削除", { class: "go del" }); let armed = 0;
+    del.addEventListener("click", async () => { if (!armed) { armed = 1; del.classList.add("armed"); del.replaceChildren(pxIcon(IC.check)); del.setAttribute("aria-label", "もう一度押すと削除"); setTimeout(() => { armed = 0; del.classList.remove("armed"); del.replaceChildren(pxIcon(IC.trash)); del.setAttribute("aria-label", "削除"); }, 3000); return; }
       const r = await api("POST", "/api/template_delete", { name: cur.name }); if (r.ok) done(); else toast(({ "template is used by a session": "使用中のセッションがあります", "the last template cannot be deleted": "最後のテンプレートは消せません" })[r.j.error] || r.j.error || "削除できませんでした"); });
     form.append(del); }
   return [header(cur ? "テンプレートを編集" : "新しいテンプレート", "tpl", false), el("main", {}, form)];
 }
 function chatView(sid) {
   const s = S.sessions.get(sid); if (!s) { chatUI = null; return [header("HACHIWARE", true), el("main", {}, el("div", { class: "center" }, S.live ? "このセッションは見つかりません" : "接続しています…"))]; }
-  const c = chat(sid), [lbl, cls] = state(s);
+  const c = chat(sid);
   const prev = document.querySelector("main"); const stick = !prev || prev.scrollHeight - prev.scrollTop - prev.clientHeight < 120;
   const main = el("main", {}, c.blocks.map((b) => block(sid, b)), c.partial ? el("div", { class: "msg a md" }, ...mdRender(c.partial)) : null);
   const ta = el("textarea", { rows: "1", placeholder: "メッセージ", "aria-label": "メッセージ" });
   ta.value = draft.get(sid) || "";
-  const btn = el("button", { type: "submit" }, "送信");
+  const btn = el("button", { type: "submit", "aria-label": "送信", title: "送信" }, pxIcon(IC.up)); hold(btn, "送信");
   const fit = () => { ta.style.height = "auto"; const h = ta.scrollHeight + 2; ta.style.height = Math.min(h, 140) + "px"; ta.style.overflowY = h > 140 ? "auto" : "hidden"; };
   ta.addEventListener("input", (e) => { draft.set(sid, ta.value); fit(); if (!e.isComposing) suggest(sid, ta); });
   ta.addEventListener("compositionend", () => suggest(sid, ta));
@@ -383,15 +421,15 @@ function chatView(sid) {
   const f = el("form", { onsubmit: async (e) => { e.preventDefault(); const t = ta.value.trim(); if (!t) return; btn.disabled = true; const r = await api("POST", "/api/send", { sid, text: t }); btn.disabled = false; if (r.ok) { ta.value = ""; draft.delete(sid); fit(); if (r.j.queued) toast("順番待ち " + r.j.queued + "件"); } else toast(r.j.error === "session ended" ? "このセッションは終了しています" : (r.j.error || "送れませんでした")); } }, ta, btn);
   queueMicrotask(() => { fit(); if (stick) main.scrollTop = main.scrollHeight; else if (prev) main.scrollTop = prev.scrollTop; });
   const pk = el("div", { class: "pick", id: "pick" }); drawPick(pk);
-  const hd = header((s.name || "(無題)") + "　" + lbl, true, false, () => sessionSheet(s));
+  const hd = header([(s.name || "(無題)") + "　", stLamp(s)], true, false, () => sessionSheet(s));
   chatUI = { sid, hd, main, ta, fit }; // kept mounted while this session is open
   return [hd, main, pk, f];
 }
 // a live update repaints only the message list; the composer keeps its DOM node, draft, focus, caret and IME state
 function updateChat(ui, sid) {
   const s = S.sessions.get(sid);
-  const c = chat(sid), [lbl] = state(s);
-  const h1 = ui.hd.querySelector("h1"); if (h1) h1.textContent = (s.name || "(無題)") + "　" + lbl;
+  const c = chat(sid);
+  const h1 = ui.hd.querySelector("h1"); if (h1) h1.replaceChildren((s.name || "(無題)") + "　", stLamp(s));
   const dot = ui.hd.querySelector(".dot"); if (dot) { dot.className = "dot" + (S.live ? " on" : ""); dot.title = S.live ? "接続中" : "切断"; }
   const stick = ui.main.scrollHeight - ui.main.scrollTop - ui.main.clientHeight < 120, top = ui.main.scrollTop;
   const msgs = c.blocks.map((b) => block(sid, b)); if (c.partial) msgs.push(el("div", { class: "msg a md" }, ...mdRender(c.partial)));
@@ -408,7 +446,7 @@ function newView() {
   if (!nw.cwd && nw.ch.folders.length) nw.cwd = nw.ch.folders[0];
   const name = el("input", { id: "nf-name", maxlength: "40", placeholder: "省略できます", "aria-label": "名前", value: nw.name, oninput: (e) => { nw.name = e.target.value; } });
   const text = el("textarea", { id: "nf-text", placeholder: "省略できます", "aria-label": "最初のメッセージ", oninput: (e) => { nw.text = e.target.value; } }); text.value = nw.text;
-  const go = el("button", { class: "go", type: "submit" }, nw.busy ? "作成しています…" : "作成"); go.disabled = nw.busy || !nw.tpl;
+  const go = el("button", { class: "go", type: "submit", "aria-label": nw.busy ? "作成しています" : "作成", title: "作成" }, pxIcon(nw.busy ? IC.clock : IC.check)); hold(go, "作成"); go.disabled = nw.busy || !nw.tpl;
   const f = el("form", { class: "nf", onsubmit: async (e) => {
     e.preventDefault(); if (nw.busy) return; nw.busy = true; go.disabled = true;
     const body = { template: nw.tpl, cwd: nw.cwd, permission_mode: nw.k.perm, ...pickBody(nw.k) }; if (nw.name.trim()) body.name = nw.name.trim(); if (nw.text.trim()) body.text = nw.text.trim();
