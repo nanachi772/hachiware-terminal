@@ -10,7 +10,7 @@ W="$(cd "${TMPDIR:-/tmp}" && pwd -W)/hachiware-e2e-ph127-work"; rm -rf data-test
 C="$T/hachiware-ctl.exe"; fail=0
 chk(){ if echo "$2" | grep -aq -- "$3"; then echo "PASS $1"; else echo "FAIL $1 :: $(echo "$2" | head -c 600)"; fail=1; fi; }
 cat > "$HACHIWARE_HOME/config.json" <<JSON
-{"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[
+{"workers":{"enabled":["claude","opencode","codex","antigravity"]},"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[
 {"name":"標準","command":"$T/fake-claude.exe","args":["--model","sonnet"],"advisor":"opus"},
 {"name":"全部自動 ⚠","command":"$T/fake-claude.exe","args":["--model","sonnet"],"advisor":"opus","permission_mode":"bypassPermissions"},
 {"name":"慎重 (effort medium)","command":"$T/fake-claude.exe","args":["--model","sonnet","--effort","medium"],"advisor":"opus"}]}
@@ -24,7 +24,7 @@ mkdir -p "$R/evidence"
 OUT=$(node scripts/phone-check-127.js "$B" "$KEY" "$R/evidence" 2>&1); echo "$OUT" > data-test-ph127/check.json
 chk form-opened "$OUT" '"formOpened": true'
 chk no-horizontal-scroll "$OUT" '"noHorizontalScroll": true'
-chk five-models "$OUT" 'Claude Sonnet' ; chk opus-offered "$OUT" 'Claude Opus'; chk opencode-offered "$OUT" 'OpenCode（無料 DeepSeek）'
+chk five-models "$OUT" 'Claude Sonnet' ; chk opus-offered "$OUT" 'Claude Opus'; chk opencode-offered "$OUT" 'OpenCode'
 chk preset-fills-permission "$OUT" '"presetFillsPerm": "bypassPermissions"'
 chk preset-fills-effort "$OUT" '"presetFillsEffort": "medium"'
 chk builtin-presets-not-listed "$OUT" '"builtinPresetsHidden": true'

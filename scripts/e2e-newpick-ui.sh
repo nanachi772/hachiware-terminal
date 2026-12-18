@@ -9,7 +9,7 @@ W="$(cd "${TMPDIR:-/tmp}" && pwd -W)/hachiware-e2e-np127-work"; rm -rf data-test
 C="$T/hachiware-ctl.exe"; fail=0
 chk(){ if echo "$2" | grep -aq -- "$3"; then echo "PASS $1"; else echo "FAIL $1 :: $(echo "$2" | head -c 500)"; fail=1; fi; }
 cat > "$HACHIWARE_HOME/config.json" <<JSON
-{"default_cwd":"$W","summary_source":"local","title_llm":{"url":"","model":""},"templates":[{"name":"標準","command":"$T/fake-claude.exe","args":["--model","sonnet"],"advisor":"opus"}]}
+{"workers":{"enabled":["claude","opencode","codex","antigravity"]},"default_cwd":"$W","summary_source":"local","title_llm":{"url":"","model":""},"templates":[{"name":"標準","command":"$T/fake-claude.exe","args":["--model","sonnet"],"advisor":"opus"}]}
 JSON
 stop_stale "$C"
 "$T/hachiware-host.exe" 2> data-test-np127/host.log & HP=$!; sleep 1.2
@@ -28,7 +28,7 @@ chk popup-order-orch-perm-model-effort "$(echo "$H1" | grep -a '^hit' | grep -ao
 H2=$("$T/hachiware.exe" --png data-test-np127/m.png --agent-menu --np 2,0,0,0 --dump-hits 2>&1); chk opencode-has-no-orch-switch "$(echo "$H2" | grep -ac 'new_orch_tog')" '^0$'; chk opencode-has-no-effort-rows "$(echo "$H2" | grep -ac 'new_eff ')" '^0$'
 chk five-model-rows "$(echo "$H1" | grep -ac 'new_mk ')" '^5$'; chk three-permission-rows "$(echo "$H1" | grep -ac 'new_perm ')" '^3$'
 # combination 1: OpenCode + 全部自動;  2: Claude Opus + 司令塔 + 全部自動;  3: Claude Opus + 毎回確認 + 慎重
-click_go 2,2,0,0 c1; L=$($C req '{"cmd":"list"}'); chk combo-opencode-bypass "$(echo "$L" | pj 1)" '\["opencode",false,"bypassPermissions","opencode/'
+click_go 2,2,0,0 c1; L=$($C req '{"cmd":"list"}'); chk combo-opencode-bypass "$(echo "$L" | pj 1)" '\["opencode",false,"bypassPermissions","",""' # prod138: no forced model any more - the session's model stays empty (= the CLI's own setting)
 click_go 1,2,1,0 c2; L=$($C req '{"cmd":"list"}'); chk combo-opus-orch-bypass "$(echo "$L" | pj 2)" '\["claude",true,"bypassPermissions","opus"'
 click_go 1,0,0,2 c3; L=$($C req '{"cmd":"list"}'); chk combo-opus-careful-ask "$(echo "$L" | pj 3)" '\["claude",false,"default","opus","medium"\]'
 click_go 0,1,0,0 c4; L=$($C req '{"cmd":"list"}'); chk combo-sonnet-accept-edits "$(echo "$L" | pj 4)" '\["claude",false,"acceptEdits","sonnet"'

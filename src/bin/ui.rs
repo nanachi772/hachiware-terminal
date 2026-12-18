@@ -5,7 +5,9 @@
 //!     --theme n | --hover min|max|close | --zoomed  picks the theme, a hovered caption button, the restore glyph (prod9 evidence shots)
 #![windows_subsystem = "windows"] // prod28: a GUI-subsystem exe never gets a console window (started from a shortcut / task / Explorer); --png output still works through pipes and files
 #![allow(non_snake_case, clippy::missing_safety_doc)]
+use hachiware::agents::Agent;
 use hachiware::anim::{self, Kind, Pose, Scene};
+use hachiware::workers;
 use hachiware::keys;
 use hachiware::links;
 use hachiware::proto::{self, b64dec, b64enc};
@@ -56,7 +58,7 @@ fn block_step(t: &mut TermUi, dir: i32) {
     t.view = match (t.view, dir) { (None, d) if d < 0 && n > 0 => Some(n - 1), (Some(i), d) if d < 0 => Some(i.saturating_sub(1)), (Some(i), d) if d > 0 => if i + 1 < n { Some(i + 1) } else { None }, (v, _) => v };
 }
 #[derive(Clone, Copy, PartialEq)] enum Focus { Chat, Term(u32) }
-struct Model { sessions: BTreeMap<u32, Sess>, terms: BTreeMap<u32, TermUi>, cur: Option<u32>, focus: Focus, replayed: bool, connected: bool, dirty: bool, expand_all: bool, default_cwd: String, new_mode: String, notice: String, copied: String, ask_fetch: bool, usage: Value, summaries: BTreeMap<u32, String>, hover_sid: Option<u32>, arch: Option<Arch>, arch_items: Vec<Value>, arch_open: bool, fonts: Vec<String>, fontpick: Option<(bool, usize)>, optpick: Option<usize>, // prod32: installed families; the open picker = (mono?, first row shown)
+struct Model { sessions: BTreeMap<u32, Sess>, terms: BTreeMap<u32, TermUi>, cur: Option<u32>, focus: Focus, replayed: bool, connected: bool, dirty: bool, expand_all: bool, default_cwd: String, new_mode: String, notice: String, copied: String, ask_fetch: bool, usage: Value, summaries: BTreeMap<u32, String>, hover_sid: Option<u32>, arch: Option<Arch>, arch_items: Vec<Value>, arch_open: bool, fonts: Vec<String>, fontpick: Option<(bool, usize)>, optpick: Option<usize>, opt_top: usize, // prod32: installed families; the open picker = (mono?, first row shown)
     // prod39: every archived record (raw; masked where drawn) and whether the session pane shows the archive list
    
     side_scroll: f32, // prod25 R3: how far the session list is scrolled (px, 0 = top)
@@ -71,9 +73,16 @@ struct Model { sessions: BTreeMap<u32, Sess>, terms: BTreeMap<u32, TermUi>, cur:
     ime_burst: usize, ime_single: bool, // prod99: chars still to come from an IME commit of 2+ characters (they never open a list) / the last commit was ONE character (a key the IME handled itself: counts as typed)
     eat_char: Option<char>, // prod97
     md_copy: Option<(u32, usize, usize)>, // prod116: the code-block copy button last pressed (sid, block key, fence index), so it can say コピー済
+    set_top: usize, tpl: Option<TplUi>, pairp: Option<PairUi>, // prod139: first settings row shown (the rows scroll), the template editor and the phone-pairing panel (side panels like the keybinding list)
     sel: Option<Sel> } // prod105: the mouse selection in the chat text: the WM_CHAR the KEYDOWN just consumed (Tab, Enter, Backspace, Ctrl+], ...), dropped once when it arrives
 // menu_perm: the open menu is the permission menu (else model / effort)
 #[derive(Default)] struct SetUi { edit: Option<usize>, buf: String }
+/// prod139: the template editor. sel = index into `tpl_list`, top = first list row shown, arm = 削除 was pressed once (the second press deletes)
+#[derive(Default, Clone)] struct TplUi { sel: usize, top: usize, arm: bool }
+/// prod139: the pairing panel. url = the one-time pairing address the host made (drawn as a QR, never as text), at = when (ms)
+#[derive(Default, Clone)] struct PairUi { url: String, at: u64 }
+const PAIR_TTL_MS: u64 = 120_000; // remote::PAIR_TTL
+
 /// 3.4: the archive screen. `items` come from the host's `archive` search and are masked (3.16) on arrival;
 /// `sel` = the opened record, `top` = the first row shown (the wheel / PageUp-Down move it), `err` = why the list is empty when the host is away.
 #[derive(Default)] struct Arch { q: String, items: Vec<Value>, cur: usize, sel: Option<usize>, top: usize, err: Option<String>, gen: u64, loading: bool, dscroll: f32 }
@@ -118,23 +127,61 @@ fn side_geom(m: &Model, h: f32) -> (f32, f32) {
     (vb, (side_content_h(m) - (vb - top)).max(0.0))
 }
 /// rows of the font picker that fit (shared by the drawing and the wheel limit)
-impl Model { fn picking(&self) -> bool { self.fontpick.is_some() || self.optpick.is_some() || self.keypick.is_some() } } // prod68 / prod95: a font list, an option list or the keybinding list is open
+impl Model { fn picking(&self) -> bool { self.fontpick.is_some() || self.optpick.is_some() || self.keypick.is_some() || self.tpl.is_some() || self.pairp.is_some() } } // prod68 / prod95: a font list, an option list or the keybinding list is open
 /// prod69: the settings panel and its choice list sit side by side. (settings x0, settings width, list x0, list width); alone, the list is centred
 /// prod70: the local LLM URL row is shown only while the summary source is local, directly under that source row
 fn settings_rows(m: &Model) -> Vec<usize> {
-    let mut v = vec![0usize, 1, 2, 9, 5]; // prod71: the zoom row goes right under the scene row; all other rows keep their order and ids
-    if m.cfg["summary_source"].as_str() == Some("local") { v.push(3); }
-    v.extend_from_slice(&[4, 6, 7, 8, 10, 11]); // prod80: 音声モデル goes last, so every earlier row keeps its place
+    // prod139: grouped - how it looks (0 2 9 6 7 8, 17 = キー割り当て), new sessions (4 1 18 21 19 20), titles/summaries (5, then the local URL + model or the Claude command), voice (10), phone link (22 11 23), 子ワーカー (12..16), usage anchors (26 27). Ids never change (tests and the opt lists key on them).
+    let mut v = vec![0usize, 2, 9, 6, 7, 8, 17, 4, 1, 18, 21, 19, 20, 5];
+    if m.cfg["summary_source"].as_str() == Some("local") { v.extend_from_slice(&[3, 24]); } else { v.push(25); }
+    v.extend_from_slice(&[10, 22, 28, 11, 23]);
+    // prod138: 子ワーカー - which CLIs this PC has (row 12), the model of each defined CLI (13 OpenCode / 14 Codex / 15 Antigravity; default = the CLI's own setting), the user's routing text (16)
+    v.push(12); for (i, a) in WORKER_CLIS.iter().enumerate() { if workers::is_enabled(&m.cfg, *a) { v.push(13 + i); } } v.push(16);
+    v.extend_from_slice(&[26, 27]);
     v
 }
+const WORKER_CLIS: [Agent; 3] = [Agent::OpenCode, Agent::Codex, Agent::Antigravity];
+/// prod138: the detection lamp of one CLI - "確認中" until the host's background look is done; never changes what is defined
+fn detect_lamp(cfg: &Value, a: Agent) -> &'static str {
+    if cfg["_detect"]["done"] != true { return "確認中…"; }
+    if cfg["_detect"]["agents"][a.name()]["found"] == true { "見つかりました" } else { "見つかりません ⚠" }
+}
+/// prod139: every template as (template, editable): the ones stored in config.json first, then the host's built-ins (read-only; 複製 makes an editable copy)
+fn tpl_list(c: &Value) -> Vec<(Value, bool)> {
+    c["templates"].as_array().into_iter().flatten().map(|t| (t.clone(), true)).chain(c["_builtins"].as_array().into_iter().flatten().map(|t| (t.clone(), false))).collect()
+}
+fn tpl_stored(c: &Value) -> usize { c["templates"].as_array().map_or(0, |a| a.len()) }
+fn tpl_default_name(c: &Value) -> String { c["default_template"].as_str().map(String::from).or_else(|| c["templates"][0]["name"].as_str().map(String::from)).unwrap_or_default() }
+fn tpl_agent(t: &Value) -> Agent { t["agent"].as_str().and_then(Agent::from_name).unwrap_or(Agent::Claude) }
+fn tpl_args(t: &Value) -> Vec<String> { t["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect() }
+const TPL_PERMS: [(&str, &str); 5] = [("継承", ""), ("確認", "default"), ("編集自動", "acceptEdits"), ("全部自動", "bypassPermissions"), ("計画", "plan")];
+fn remote_value(c: &Value) -> String {
+    let r = &c["_remote"];
+    if c["remote"]["enabled"] != true { return "オフ（スマホからは接続できません）".into(); }
+    if r["running"] == true { return format!("オン（動作中 {}。Tailscale 内のみ）", r["addr"].as_str().unwrap_or("")); }
+    match r["error"].as_str().filter(|e| !e.is_empty()) { Some(e) => format!("オン ⚠ 起動できません: {e}"), None => "オン（起動中…）".into() }
+}
+fn keys_value(c: &Value) -> String {
+    let n = keys::SPECS.iter().filter(|s| keys::is_changed(c, s.id)).count(); let d = keys::conflicts(c).len();
+    format!("{}{}", if n == 0 { "すべて既定".to_string() } else { format!("{n} 件を変更中") }, if d > 0 { format!("／⚠ 同じキーが重複 {d} 件") } else { String::new() })
+}
+fn opt_text(v: &str, empty: &str) -> String { if v.is_empty() { empty.to_string() } else { v.to_string() } }
+fn model_value(cfg: &Value, a: Agent) -> String { let m = workers::model_for(cfg, a); if m.is_empty() { "そのCLIの設定に従う（既定）".to_string() } else { m } }
+fn workers_value(cfg: &Value) -> String { workers::enabled(cfg).iter().map(|a| if cfg["_detect"]["done"] == true && cfg["_detect"]["agents"][a.name()]["found"] != true { format!("{} ⚠", workers::label(*a)) } else { workers::label(*a).to_string() }).collect::<Vec<_>>().join("、") }
 fn settings_h(n: usize) -> f32 { 62.0 + 46.0 * n as f32 + 40.0 } // the pitch stays 46 whenever it fits - every regression that measures rows keeps seeing this exact geometry
 /// prod71: zooming shrinks the LOGICAL height (h here is window-height / zoom). If the panel would not fit, tighten the row
 /// pitch only as far as needed and never below a clickable 26pt, so no item is crushed; when the default panel fits nothing moves.
 fn settings_rh(h: f32, n: usize) -> f32 {
     if settings_h(n) <= h - (BAR_H + 56.0) - 4.0 { 46.0 } else { ((h - (BAR_H + 56.0) - 4.0 - 62.0 - 40.0) / n as f32).clamp(26.0, 46.0) } }
-fn settings_panel_h(m: &Model, h: f32) -> f32 { let n = if m.set.is_some() { settings_rows(m).len() } else { 10 }; 62.0 + settings_rh(h, n) * n as f32 + 40.0 } // the choice list is drawn exactly as tall as the settings panel (prod69 rule), tightened or not
-fn pick_layout(w: f32, picking: bool, with_set: bool) -> (f32, f32, f32, f32) {
-    let avail = w - SIDEBAR_W - 32.0; let (gap, mut pkw) = (12.0f32, 320.0f32);
+/// prod139: how many settings rows are drawn at once. All of them while the panel fits the window at the normal pitch; otherwise as many as fit (at least 5) and the wheel scrolls the rest.
+fn settings_vis(m: &Model, h: f32) -> usize {
+    let n = settings_rows(m).len(); let avail = h - (BAR_H + 56.0) - 4.0;
+    if settings_h(n) <= avail { n } else { (((avail - 62.0 - 40.0) / 46.0).floor().max(0.0) as usize).clamp(5, n) }
+}
+fn settings_panel_h(m: &Model, h: f32) -> f32 { let n = if m.set.is_some() { settings_vis(m, h) } else { 10 }; 62.0 + settings_rh(h, n) * n as f32 + 40.0 } // the choice list is drawn exactly as tall as the settings panel (prod69 rule), tightened or not
+fn side_w(m: &Model) -> f32 { if m.tpl.is_some() || m.pairp.is_some() { 460.0 } else { 320.0 } } // prod139: the editors want a wider list than a choice list
+fn pick_layout(w: f32, picking: bool, with_set: bool, sw: f32) -> (f32, f32, f32, f32) {
+    let avail = w - SIDEBAR_W - 32.0; let (gap, mut pkw) = (12.0f32, sw);
     if !picking { let pw = 540.0f32.min(avail); return (SIDEBAR_W + (w - SIDEBAR_W - pw) / 2.0, pw, 0.0, 0.0); }
     if !with_set { let pk = pkw.min(avail); let x = SIDEBAR_W + (w - SIDEBAR_W - pk) / 2.0; return (0.0, 0.0, x, pk); }
     let mut pw = 540.0f32; if pw + gap + pkw > avail { pw = (avail - gap - pkw).max(340.0); } if pw + gap + pkw > avail { pkw = (avail - gap - pw).max(180.0); } // prod71: a zoomed window is logically small - both panels give way (never past the sidebar or the right edge)
@@ -147,7 +194,7 @@ fn keypick_max(ph: f32) -> usize { keys::SPECS.len().saturating_sub(keypick_rows
 fn arch_wheel(a: &mut Arch, notches: f32, h: f32) { let max = a.items.len().saturating_sub(arch_rows_fit(h));
     a.top = ((a.top as i64 + (notches * 3.0).round() as i64).clamp(0, max as i64)) as usize }
 impl Model {
-    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, agent_menu: false, np: NewPick::default(), dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, ime_burst: 0, ime_single: false, eat_char: None, md_copy: None, sel: None } }
+    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, opt_top: 0, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, agent_menu: false, np: NewPick::default(), dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, ime_burst: 0, ime_single: false, eat_char: None, md_copy: None, set_top: 0, tpl: None, pairp: None, sel: None } }
     /// prod71: the paint-time scale of the WHOLE UI. All drawing stays in LOGICAL points; only the render target's
     /// transform scales, so chat / terminal / sidebar / cat / gauges grow together and a 100% frame is bit-identical.
     fn z(&self) -> f32 { self.ui_zoom as f32 / 100.0 }
@@ -164,6 +211,7 @@ fn zoom_step(cur: usize, dir: i32) -> usize {
 /// the render-target transform for scale s; only ever set when s != 1.0 (at 100% nothing is touched, so output is byte-identical)
 fn zoom_mtx(s: f32) -> windows_numerics::Matrix3x2 { windows_numerics::Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 } }
 fn i_prev_tool(b: &[Blk], i: usize) -> bool { i > 0 && matches!(b[i - 1], Blk::Tool { .. }) }
+fn jstr_or(v: &Value) -> String { v.as_str().unwrap_or("").to_string() } // prod139: a missing key is an empty text box, not the word "null"
 fn jstr(v: &Value) -> String { v.as_str().map(String::from).unwrap_or_else(|| v.to_string()) }
 fn tool_text(v: &Value) -> String {
     match v { Value::String(s) => s.clone(), Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"), o => o.to_string() }
@@ -272,6 +320,7 @@ fn apply(m: &mut Model, ev: &Value) {
         "archive" if ev["gen"].as_u64() == Some(0) => { m.arch_items = ev["items"].as_array().cloned().unwrap_or_default(); } // prod39: the session pane's list keeps every record (no take(12))
         "archive" => { if let Some(a) = m.arch.as_mut() { if ev["gen"].as_u64() == Some(a.gen) { a.set_result(if ev["ok"] == true { Some(ev) } else { None }); } } } // stale answers (older gen) are dropped
         "config" => { if ev["cfg"].is_object() { m.default_cwd = jstr(&ev["cfg"]["default_cwd"]); m.new_mode = new_mode_label(&ev["cfg"]); m.cfg = ev["cfg"].clone(); m.ui_zoom = zoom_from_cfg(&ev["cfg"]); } } // prod20 + prod71: a settings change was saved; show what the host really holds, including the zoom step
+        "pair" => { if let Some(p) = m.pairp.as_mut() { p.url = jstr_or(&ev["url"]); p.at = now_ms(); } } // prod139: the host made a one-time pairing address
         "notice" => { m.notice = jstr(&ev["text"]); }
         // prod60: the recognizer's answer (or why there is none). The text goes into THE SESSION THE RECORDING STARTED IN, appended, never sent.
         "voice" => { m.mic = Mic::Idle; let (t, e) = (jstr(&ev["text"]), jstr(&ev["err"]));
@@ -395,6 +444,7 @@ fn spawn_bg_worker() {
                 Ok(r) => if r["ok"] != true { notify(format!("{} が失敗: {}", v["cmd"].as_str().unwrap_or("?"), jstr(&r["error"]))); keep_draft(&v); }
                     else { if *NOTICED.lock().unwrap() { notify(String::new()); }
                         if want_reply && (v["cmd"] == "new" || v["cmd"] == "fork") { push_q(json!({"ev":"select","sid":r["sid"]}).to_string()); }
+                        if want_reply && v["cmd"] == "remote_pair" { push_q(json!({"ev":"pair","url":r["url"]}).to_string()); }
                         if want_reply && v["cmd"] == "config_get" { push_q(json!({"ev":"config","cfg":r}).to_string()); } }
                 Err(e) => { notify(format!("ホストに届きません（{})", e)); keep_draft(&v); }
             }
@@ -410,7 +460,12 @@ const BOARD_NAMES: [&str; 5] = ["キュー", "実行中", "承認待ち", "イ�
 fn board_content_w() -> f32 { BOARD_PAD * 2.0 + 5.0 * BOARD_COL_W + 4.0 * BOARD_GAP }
 fn board_max_scroll(w: f32) -> f32 { (board_content_w() - w).max(0.0) }
 fn board_drawer_w(w: f32) -> f32 { 600.0f32.min(w * 0.9) } // about 600px; a narrow window gives it most of the width
-fn board_btn() -> D2D_RECT_F { rect(SIDEBAR_W - 126.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0) } // the same cell in both modes, so a second click on the same spot returns
+// prod137: the header's icon cells sit on five fixed 32px slots (4px gaps, 16px right margin), numbered from the right:
+// 0 New / 1 Archive (dot) or 司令塔 (non-dot) / 2 Board / 3 選ぶ / 4 未読. Every top icon has its own cell in normal and
+// Board views, so none covers another and the Board cell returns from the same spot in every theme.
+const TOP_BTN_W: f32 = 32.0; const TOP_BTN_GAP: f32 = 4.0;
+fn top_btn(slot: usize) -> D2D_RECT_F { let right = SIDEBAR_W - 16.0 - slot as f32 * (TOP_BTN_W + TOP_BTN_GAP); rect(right - TOP_BTN_W, BAR_H + 4.0, right, BAR_H + 28.0) }
+fn board_btn() -> D2D_RECT_F { top_btn(2) } // the same cell in both modes, so a second click on the same spot returns
 fn board_col_of(s: &Sess) -> usize { anim::board_col(anim::kind_of(&s.state, s.pending, &s.last_note), s.turns > 0) }
 fn board_cols(m: &Model) -> [Vec<u32>; 5] { let mut c: [Vec<u32>; 5] = Default::default(); for s in m.sessions.values() { c[board_col_of(s)].push(s.id); } c }
 fn board_esc(m: &mut Model) -> bool { if m.board && m.board_drawer { m.board_drawer = false; m.dirty = true; true } else { false } } // Esc: always closes the drawer (never the board, never the selection)
@@ -644,6 +699,7 @@ fn tip_text(a: &Act, m: &Model) -> Option<String> {
         Act::Mascot => Some(format!("{}（クリックで内訳）", mascot_state_text(m))),
         Act::ArchSidePick(i) => m.arch_items.get(*i).map(|r| format!("{}（{}）\n{}", hachiware::mask::mask(&jstr(&r["title"])), jstr(&r["ended"]), hachiware::mask::mask(&jstr(&r["cwd"])))), // prod39: the row is short, the hover carries the whole title and folder
         Act::Mic => Some(mic_tip(m.mic, voice_kind(&m.cfg)).to_string()),
+        Act::Ed(i) => ed_tip(m, *i),
         Act::NoticeCopy => Some("クリックでコピー".into()),
         Act::PickPerm(_, o) => Some(format!("権限モード: {}", perm_label(o))),
         Act::PickModel(_, o) => Some(format!("モデル: {o}")),
@@ -681,7 +737,9 @@ fn pend_start(s: &Sess) -> bool { s.state != "done" && (s.model != s.run_model |
 /// eff: 0 = Claude Code's own default, 1.. = EFFORT_PICKS[eff - 1].
 #[derive(Clone, Copy, Default)] struct NewPick { mk: usize, perm: usize, orch: bool, eff: usize }
 /// (label, agent, Claude model). Rows are in the order the popup draws them.
-const NEW_MODELS: [(&str, &str, &str); 5] = [("Claude Sonnet", "claude", "sonnet"), ("Claude Opus", "claude", "opus"), ("OpenCode（無料 DeepSeek）", "opencode", ""), ("Codex", "codex", ""), ("Antigravity", "antigravity", "")];
+const NEW_MODELS: [(&str, &str, &str); 5] = [("Claude Sonnet", "claude", "sonnet"), ("Claude Opus", "claude", "opus"), ("OpenCode", "opencode", ""), ("Codex", "codex", ""), ("Antigravity", "antigravity", "")];
+/// prod138: the NEW_MODELS rows this PC's user defined as workers (settings 子ワーカー). An agent that is not defined cannot be picked by hand either.
+fn new_model_idx(cfg: &Value) -> Vec<usize> { let on = workers::enabled(cfg); (0..NEW_MODELS.len()).filter(|&k| Agent::from_name(NEW_MODELS[k].1).is_some_and(|a| on.contains(&a))).collect() }
 impl NewPick {
     fn claude(&self) -> bool { NEW_MODELS[self.mk.min(NEW_MODELS.len() - 1)].1 == "claude" }
     /// the `new` request for these picks: explicit agent / model / permission / 司令塔 / 慎重, no template (the host starts from its default template and applies them)
@@ -743,6 +801,7 @@ struct G { d2d: ID2D1Factory, dw: IDWriteFactory, ui: IDWriteTextFormat, ui_b: I
 // prod116: MdCopy(sid, block key, fence index) = the copy button of fence #3 of chat block #2
 #[derive(Clone)] enum Act { BoardPin, Select(u32), New, AgentMenu, NewMk(usize), NewPerm(usize), NewOrchTog, NewEff(usize), NewGo, NewOrch, Kill(u32), Resume(u32), Drop(u32), Archive(u32), JumpUnread, Unqueue(u32, usize), OpenTerm, Open(String, String), BlockPrev(u32), BlockNext(u32), BlockCopy(u32), BlockLive(u32), MdCopy(u32, usize, usize), Tool(u32, usize), Answer(u32, String, bool), AnswerAlways(u32, String), FocusChat, FocusTerm(u32), CloseTerm(u32), WinMin, WinMax, WinClose, ArchOpen, ArchShut, ArchSearch, ArchSidePick(usize), ArchClose, ArchPick(usize), ArchBack, ArchNew(String), Scene, Panel(u32), Mascot, Jump(usize), BoardToggle, BoardPick(u32), BoardClose, BoardDone(u32),
     // prod20: settings screen (open / close / a row), model & effort menu (open / close / pick), and the click-eater behind an overlay
+    Ed(usize), // prod139: every hit inside the template editor / pairing panel (ed_act decodes the number)
     SetOpen, SetClose, SetRow(usize), ModelMenu(u32), MenuClose, PickModel(u32, &'static str), PickEffort(u32, &'static str), PickPerm(u32, &'static str), Usage, UsageBar(usize), Divider, BandCwd(u32), BandBranch(u32), BandPerm(u32), EffortMenu(u32), OpenLogs, OpenWorkdir, CardMenu(u32), Fork(u32), Send, PickFont(usize), FontClose, Mic, NoticeCopy, NoticeClose, AskYes, AskNo, KeyOpen, KeyRow(usize), KeyResetAll, KeyClose, FindField(u8), FindNext, FindPrev, FindOne, FindAll, FindClose, Nop } // prod9: the integrated title bar's three buttons join the same table as everything else
 struct Hit { r: D2D_RECT_F, a: Act }
 /// keep the tail of a path (the folder name is what identifies the work)
@@ -849,7 +908,7 @@ fn click_at(hits: &[Hit], picking: bool, x: f32, y: f32) -> Option<Act> {
     // prod95: the keybinding list is an overlay like the font list: nothing behind it may take its click.
     if picking && hits.iter().any(|h| matches!(h.a, Act::KeyRow(_) | Act::KeyResetAll | Act::KeyClose)) {
         hits.iter().find(|hh| matches!(hh.a, Act::KeyRow(_) | Act::KeyResetAll | Act::KeyClose | Act::Nop) && inside(&hh.r, x, y)).map(|hh| hh.a.clone())
-    } else if picking { hits.iter().find(|hh| matches!(hh.a, Act::PickFont(_) | Act::FontClose | Act::Nop | Act::SetRow(_) | Act::SetClose) && inside(&hh.r, x, y)).map(|hh| hh.a.clone()) } else { hit_at(hits, x, y) }
+    } else if picking { hits.iter().find(|hh| matches!(hh.a, Act::PickFont(_) | Act::FontClose | Act::Nop | Act::SetRow(_) | Act::SetClose | Act::Ed(_)) && inside(&hh.r, x, y)).map(|hh| hh.a.clone()) } else { hit_at(hits, x, y) }
 }
 /// prod45: the session card under a point (for the right click), whatever small button lies on top of it
 fn card_at(hits: &[Hit], x: f32, y: f32) -> Option<u32> { hits.iter().find_map(|hh| match hh.a { Act::Select(i) if inside(&hh.r, x, y) => Some(i), _ => None }) }
@@ -955,7 +1014,7 @@ fn act_label(a: &Act) -> String {
         Act::AnswerAlways(..) => "answer_always".to_string(), Act::FocusChat => "focus_chat".to_string(), Act::Send => "send".to_string(), Act::NoticeCopy => "notice_copy".to_string(), Act::NoticeClose => "notice_close".to_string(), Act::AskYes => "ask_yes".to_string(), Act::AskNo => "ask_no".to_string(), Act::OpenLogs => "open_logs".to_string(), Act::CardMenu(i) => format!("card_menu {i}"), Act::Fork(i) => format!("fork {i}"), Act::OpenWorkdir => "open_workdir".to_string(), Act::EffortMenu(i) => format!("effort_menu {i}"), Act::PickFont(i) => format!("pick_font {i}"), Act::FontClose => "font_close".to_string(), Act::Mic => "mic".to_string(),
         Act::FocusTerm(t) => format!("focus_term {t}"), Act::CloseTerm(t) => format!("close_term {t}"),
         Act::WinMin => "win_min".to_string(), Act::WinMax => "win_max".to_string(), Act::WinClose => "win_close".to_string(),
-        Act::ArchOpen => "arch_open".to_string(), Act::ArchShut => "arch_shut".to_string(), Act::ArchSearch => "arch_search".to_string(), Act::ArchSidePick(i) => format!("arch_side_pick {i}"), Act::ArchClose => "arch_close".to_string(), Act::ArchPick(i) => format!("arch_pick {i}"), Act::ArchBack => "arch_back".to_string(), Act::ArchNew(_) => "arch_new".to_string(), Act::Scene => "scene".to_string(), Act::Panel(i) => format!("panel {i}"), Act::SetOpen => "set_open".to_string(), Act::SetClose => "set_close".to_string(), Act::SetRow(i) => format!("set_row {i}"), Act::ModelMenu(i) => format!("model_menu {i}"), Act::MenuClose => "menu_close".to_string(), Act::PickModel(i, v) => format!("pick_model {i} {v}"), Act::PickEffort(i, v) => format!("pick_effort {i} {v}"), Act::PickPerm(i, v) => format!("pick_perm {i} {v}"), Act::Usage => "usage".to_string(), Act::UsageBar(i) => format!("usage_bar {i}"), Act::Divider => "divider".to_string(), Act::BandCwd(i) => format!("band_cwd {i}"), Act::BandBranch(i) => format!("band_branch {i}"), Act::BandPerm(i) => format!("band_perm {i}"), Act::Nop => "nop".to_string(), Act::Mascot => "mascot".to_string(), Act::Jump(i) => format!("jump {i}"),
+        Act::ArchOpen => "arch_open".to_string(), Act::ArchShut => "arch_shut".to_string(), Act::ArchSearch => "arch_search".to_string(), Act::ArchSidePick(i) => format!("arch_side_pick {i}"), Act::ArchClose => "arch_close".to_string(), Act::ArchPick(i) => format!("arch_pick {i}"), Act::ArchBack => "arch_back".to_string(), Act::ArchNew(_) => "arch_new".to_string(), Act::Scene => "scene".to_string(), Act::Panel(i) => format!("panel {i}"), Act::Ed(i) => format!("ed {i}"), Act::SetOpen => "set_open".to_string(), Act::SetClose => "set_close".to_string(), Act::SetRow(i) => format!("set_row {i}"), Act::ModelMenu(i) => format!("model_menu {i}"), Act::MenuClose => "menu_close".to_string(), Act::PickModel(i, v) => format!("pick_model {i} {v}"), Act::PickEffort(i, v) => format!("pick_effort {i} {v}"), Act::PickPerm(i, v) => format!("pick_perm {i} {v}"), Act::Usage => "usage".to_string(), Act::UsageBar(i) => format!("usage_bar {i}"), Act::Divider => "divider".to_string(), Act::BandCwd(i) => format!("band_cwd {i}"), Act::BandBranch(i) => format!("band_branch {i}"), Act::BandPerm(i) => format!("band_perm {i}"), Act::Nop => "nop".to_string(), Act::Mascot => "mascot".to_string(), Act::Jump(i) => format!("jump {i}"),
         Act::KeyOpen => "key_open".to_string(), Act::KeyRow(i) => format!("key_row {i}"), Act::KeyResetAll => "key_reset_all".to_string(), Act::KeyClose => "key_close".to_string(),
         Act::FindField(i) => format!("find_field {i}"), Act::FindNext => "find_next".to_string(), Act::FindPrev => "find_prev".to_string(),
         Act::FindOne => "find_one".to_string(), Act::FindAll => "find_all".to_string(), Act::FindClose => "find_close".to_string(),
@@ -1564,10 +1623,10 @@ impl Frame<'_> {
     unsafe fn draw_board(&mut self, m: &Model, w_full: f32, h: f32) {
         let (th, g) = (self.th, self.g);
         self.line("BOARD", &g.mono_s, rect(18.0, BAR_H + 8.0, 160.0, BAR_H + 24.0), th.dim);
-        self.button("＋ 新規", rect(SIDEBAR_W - 86.0, BAR_H + 4.0, SIDEBAR_W - 16.0, BAR_H + 28.0), th.acc, false, Act::New);
-        self.button("＋ 選ぶ", rect(SIDEBAR_W - 178.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0), th.acc, false, Act::AgentMenu); // prod124 / prod127: the door of the model / permission / 司令塔 picker
-        if !th.dot { self.button("司令塔", rect(SIDEBAR_W - 236.0, BAR_H + 4.0, SIDEBAR_W - 184.0, BAR_H + 28.0), th.acc, false, Act::NewOrch); } // prod120 (the dot look has its own door in the list foot)
-        if th.dot { self.button("Board中", board_btn(), th.ring, false, Act::BoardToggle); } else { self.button("一覧へ戻る", rect(SIDEBAR_W - 214.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0), th.acc, false, Act::BoardToggle); }
+        self.button("＋ 新規", top_btn(0), th.acc, false, Act::New);
+        self.button("＋ 選ぶ", top_btn(3), th.acc, false, Act::AgentMenu); // prod124 / prod127: the door of the model / permission / 司令塔 picker
+        if !th.dot { self.button("司令塔", top_btn(1), th.acc, false, Act::NewOrch); } // prod120 (the dot look has its own door in the list foot)
+        if th.dot { self.button("Board中", board_btn(), th.ring, false, Act::BoardToggle); } else { self.button("一覧へ戻る", board_btn(), th.acc, false, Act::BoardToggle); }
         let ug = usage_gauges(&m.usage);
         if th.dot { self.side_foot(m, &ug, 0.0, 0.0, 1.0, h); } else { self.button("設定", rect(16.0, h - 34.0, 76.0, h - 10.0), th.acc, false, Act::SetOpen); }
         let (yc0, yc1) = (BAR_H + 40.0, h - SIDE_BOTTOM - 8.0);
@@ -1622,7 +1681,7 @@ impl Frame<'_> {
         let (front, rest): (Vec<Hit>, Vec<Hit>) = std::mem::take(&mut self.hits).into_iter().partition(|hh| matches!(hh.a, Act::Jump(_))); self.hits = front; self.hits.extend(rest); // the outline sits over the chat: its rows are tested first
         if m.panel && m.arch.is_none() { self.draw_panel(m); }
         let n0 = self.hits.len(); // prod20: overlays own the clicks while open - their hits go to the front (rows, then the panel body, then the click-eater behind)
-        self.draw_settings(m, w, h); let n1 = self.hits.len(); self.draw_fontpick(m, w, h); self.draw_keypick(m, w, h); self.hits[n0..].rotate_left(n1 - n0); // the pickers are drawn over the settings, so their hits are tested before the settings rows'
+        self.draw_settings(m, w, h); let n1 = self.hits.len(); self.draw_fontpick(m, w, h); self.draw_keypick(m, w, h); self.draw_tpl(m, w, h); self.draw_pair(m, w, h); self.hits[n0..].rotate_left(n1 - n0); // the pickers are drawn over the settings, so their hits are tested before the settings rows'
         if m.arch.is_none() { self.draw_model_menu(m, w, h); }
         self.draw_card_menu(m, w, h); self.draw_agent_menu(m, w, h); self.draw_ask(m, w, h);
         if self.hits.len() > n0 { let ov = self.hits.split_off(n0); self.hits.splice(0..0, ov); }
@@ -1763,16 +1822,17 @@ impl Frame<'_> {
     unsafe fn draw_settings(&mut self, m: &Model, w: f32, h: f32) {
         let Some(st) = &m.set else { return };
         let (th, g) = (self.th, self.g); let c = &m.cfg;
-        let (x0, pw, _, _) = pick_layout(w, m.picking(), true); let y0 = BAR_H + 56.0;
-        let rows = settings_rows(m); let n = rows.len(); let rh = settings_rh(h, n); // prod71: 46 whenever the panel fits this window (byte-identical), tightened only when a zoomed screen runs short
-        let pr = rect(x0, y0, x0 + pw, y0 + 62.0 + rh * n as f32 + 40.0); self.fill(pr, th.bg); self.dotrect(pr, th.text);
+        let (x0, pw, _, _) = pick_layout(w, m.picking(), true, side_w(m)); let y0 = BAR_H + 56.0;
+        let rows = settings_rows(m); let n = rows.len(); let rh = settings_rh(h, settings_vis(m, h)); // prod71: 46 whenever the panel fits this window (byte-identical), tightened only when a zoomed screen runs short
+        let pr = rect(x0, y0, x0 + pw, y0 + 62.0 + rh * settings_vis(m, h) as f32 + 40.0); self.fill(pr, th.bg); self.dotrect(pr, th.text);
         self.line("設定", &g.ui_h, rect(x0 + 18.0, y0 + 14.0, x0 + 200.0, y0 + 40.0), th.text);
         self.button("閉じる", rect(x0 + pw - 76.0, y0 + 14.0, x0 + pw - 16.0, y0 + 38.0), th.acc, false, Act::SetClose);
         self.button("キー割り当て", rect(x0 + pw - 84.0 - 108.0, y0 + 14.0, x0 + pw - 84.0, y0 + 38.0), th.acc, false, Act::KeyOpen); // prod95: the list opens beside the panel (p71's 11 rows keep their geometry)
         let perm = c["default_permission_mode"].as_str().unwrap_or("default");
         let local_src = c["summary_source"].as_str() == Some("local");
         let fam = |k: &str, d: &str, ev: &str| -> String { if proto::env(ev).is_some() { format!("{}（環境変数で上書き中）", proto::env(ev).unwrap_or_default()) } else { let n = c[k].as_str().unwrap_or(""); if n.is_empty() { format!("{d}（既定）") } else { n.to_string() } } };
-        let vals: [(&str, String); 12] = [
+        let vis = settings_vis(m, h); let top = m.set_top.min(n - vis);
+        let vals: [(&str, String); 29] = [
             ("テーマ", th.name.to_string()),
             ("権限モード（新規セッションの初期値）", perm_label(perm).to_string()),
             ("アニメーション", scene_label(m.scene).to_string()),
@@ -1783,27 +1843,49 @@ impl Frame<'_> {
             ("ターミナルのフォント", fam("mono_font", DEF_MONO_FONT, "MONO_FONT")),
             ("Board: 右のチャット画面を外側クリックで閉じる", if c["board_outside_close"].as_bool().unwrap_or(true) { "オン（既定）".to_string() } else { "オフ".to_string() }),
             ("画面全体のズーム（Ctrl+ホイールでも変更可）", format!("{}%", m.ui_zoom)),
-            ("音声入力のモデル（初回のみダウンロード）", { let k = voice_kind(&m.cfg); if k == hachiware::voice::Kind::Light { format!("{}（{}・既定）", k.label(), k.model_name()) } else { format!("{}（{}）", k.label(), k.model_name()) } }),
-            ("リモートサーバーを自動起動する（スマホ連携）", if c["remote"]["autostart"] == true { "オン（Windows ログオン時にハチワレとサーバーが起動。Tailscale 内のみ）".to_string() } else { "オフ（既定。手動で hachiware-ctl remote on）".to_string() }),
+            ("音声入力のモデル（初回のみダウンロード）", { let k = voice_kind(&m.cfg); let base = if k == hachiware::voice::Kind::Light { format!("{}（{}・既定）", k.label(), k.model_name()) } else { format!("{}（{}）", k.label(), k.model_name()) };
+                if proto::env("VOICE_MODEL").is_some() { format!("{base}（保存先は環境変数で上書き中）") } else { base } }),
+            ("ログオン時にハチワレとスマホ連携を自動起動する", if c["remote"]["autostart"] == true { "オン（Windows ログオン時にハチワレとサーバーが起動。Tailscale 内のみ）".to_string() } else { "オフ（既定）".to_string() }),
+            ("子ワーカー（このPCで使えるAI。定義がすべて）", workers_value(c)),
+            ("OpenCode のモデル", model_value(c, Agent::OpenCode)), ("Codex のモデル", model_value(c, Agent::Codex)), ("Antigravity のモデル", model_value(c, Agent::Antigravity)),
+            ("司令塔への振り分け方針（空なら中立）", { let p = workers::policy(c); if p.is_empty() { "（未設定）".to_string() } else { p } }),
+            ("キー割り当て（ショートカット）", keys_value(c)),
+            ("既定のテンプレート（新規セッションで最初に使う）", { let n = tpl_default_name(c); if c["default_template"].as_str().is_some() { n } else { format!("{n}（先頭・既定）") } }),
+            ("既定のモデル（テンプレートの引数に --model が無いときだけ使う）", opt_text(c["default_model"].as_str().unwrap_or(""), "指定なし（Claude Code の既定）")),
+            ("既定のエフォート（テンプレートの引数に --effort が無いときだけ使う）", opt_text(c["default_effort"].as_str().unwrap_or(""), "指定なし（Claude Code の既定）")),
+            ("テンプレートの編集（名前・コマンド・権限・作業フォルダ ほか）", format!("{} 件（既定: {}）", tpl_stored(c), tpl_default_name(c))),
+            ("スマホ連携（リモートサーバー）", remote_value(c)),
+            ("スマホのペアリング（QR）", format!("ペアリング済み {} 台。クリックで QR を表示", c["_remote"]["devices"].as_array().map_or(0, |d| d.len()))),
+            ("ローカルLLMのモデル名（空ならサーバー既定）", opt_text(c["title_llm"]["model"].as_str().unwrap_or(""), "（サーバー既定）")),
+            ("要約用の Claude コマンド（空なら claude）", opt_text(c["summary_claude_cmd"].as_str().unwrap_or(""), "claude（既定）")),
+            ("使用量ゲージ: 5時間枠の起点（空なら既定）", opt_text(c["usage_anchor_5h"].as_str().unwrap_or(""), "（既定）")),
+            ("使用量ゲージ: 週枠の起点（空なら既定）", opt_text(c["usage_anchor_week"].as_str().unwrap_or(""), "（既定）")),
+            ("スマホ連携のポート（変えるとサーバーが入れ替わり、QR は作り直し）", match c["remote"]["port"].as_u64() { Some(p) => p.to_string(), None => format!("{}（既定）", hachiware::remote::DEFAULT_PORT) }),
         ];
-        for (slot, &i) in rows.iter().enumerate() {
+        for (slot, &i) in rows.iter().skip(top).take(vis).enumerate() {
             let (lab, val) = &vals[i];
             let ry = y0 + 54.0 + rh * slot as f32; let rr = rect(x0 + 12.0, ry, x0 + pw - 12.0, ry + rh - 6.0);
-            let editing = st.edit == Some(i); let chosen = m.optpick == Some(i) || m.fontpick.map(|(mono, _)| i == if mono { 7 } else { 6 }).unwrap_or(false);
-            let tight = rh < 40.0; // prod71: a tightened row puts label and value on ONE line so both stay readable on short/zoomed screens; rows at the default pitch draw exactly as before
+            let editing = st.edit == Some(i); let chosen = m.optpick == Some(i) || m.fontpick.map(|(mono, _)| i == if mono { 7 } else { 6 }).unwrap_or(false) || (i == 17 && m.keypick.is_some()) || (i == 21 && m.tpl.is_some()) || (i == 23 && m.pairp.is_some());
+            let tight = rh < 45.0; // prod71: a tightened row puts label and value on ONE line so both stay readable on short/zoomed screens; rows at the default pitch (46) draw exactly as before. prod138: was < 40 - at a pitch of 40..46 the two-line layout cut the value text off at the row border (the 子ワーカー rows made 13 rows the usual case on a 780px window)
             if tight {
                 let v = if editing { format!("{}▏", st.buf) } else { val.clone() };
                 self.line(&format!("{lab}  {v}"), &g.ui_s, rect(rr.left + 8.0, rr.top + 3.0, rr.right - 6.0, rr.bottom - 2.0), th.soft);
             } else {
-                self.line(lab, &g.ui_s, rect(rr.left + 10.0, rr.top + 4.0, rr.right - 8.0, rr.top + 22.0), th.dim);
+                self.line(lab, &g.ui_s, rect(rr.left + 10.0, rr.top + 4.0, rr.right - 14.0, rr.top + 22.0), th.dim);
                 let shown = if editing { format!("{}▏", st.buf) } else { val.clone() };
-                self.line(&shown, &g.mono_s, rect(rr.left + 10.0, rr.top + 22.0, rr.right - 8.0, rr.bottom - 2.0), if editing { th.text } else { th.soft });
+                self.line(&shown, &g.mono_s, rect(rr.left + 10.0, rr.top + 22.0, rr.right - 14.0, rr.bottom - 2.0), if editing { th.text } else { th.soft });
             }
             self.dotrect(rr, if editing || chosen { th.text } else { th.hair });
             self.hits.push(Hit { r: rr, a: Act::SetRow(i) });
         }
-        let note_top = y0 + 62.0 + rh * n as f32 + 10.0; // prod71: on a very short zoomed screen even the tightened panel can run past the window - draw the note only when it really fits there
-        if note_top + 20.0 <= h { self.line("文字欄はクリックして入力、Enter で保存、Esc で取消。ほかの行は一覧から選びます。", &g.mono_s, rect(x0 + 18.0, note_top, x0 + pw - 10.0, y0 + 62.0 + rh * n as f32 + 30.0), th.dim); }
+        if vis < n { // prod139: the rows scroll - a thin bar on the panel's right edge shows where the window sits
+            let (t0, t1) = (y0 + 54.0, y0 + 54.0 + rh * vis as f32 - 6.0); let len = t1 - t0; let th_h = (len * vis as f32 / n as f32).max(14.0);
+            let ty = t0 + (len - th_h) * (top as f32 / (n - vis) as f32);
+            self.fill(rect(x0 + pw - 8.0, t0, x0 + pw - 6.0, t1), th.hair); self.fill(rect(x0 + pw - 9.0, ty, x0 + pw - 5.0, ty + th_h), th.dim);
+        }
+        let note_top = y0 + 62.0 + rh * vis as f32 + 10.0; // prod71: on a very short zoomed screen even the tightened panel can run past the window - draw the note only when it really fits there
+        if note_top + 20.0 <= h { let msg = if vis < n { format!("文字欄はクリックして入力、Enter で保存、Esc で取消。ホイールで上下（{}〜{} / {} 行）", top + 1, top + vis, n) } else { "文字欄はクリックして入力、Enter で保存、Esc で取消。ほかの行は一覧から選びます。".to_string() };
+            self.line(&msg, &g.mono_s, rect(x0 + 18.0, note_top, x0 + pw - 10.0, y0 + 62.0 + rh * vis as f32 + 30.0), th.dim); }
         self.hits.push(Hit { r: pr, a: Act::Nop });
         self.hits.push(Hit { r: rect(0.0, 0.0, w, h), a: if m.keypick.is_some() { Act::KeyClose } else if m.picking() { Act::FontClose } else { Act::SetClose } }); // outside click closes the open list first
     }
@@ -1812,7 +1894,7 @@ impl Frame<'_> {
         if let Some(row) = m.optpick { return self.draw_optpick(m, row, w, h); }
         let Some((mono, top)) = m.fontpick else { return };
         let (th, g) = (self.th, self.g);
-        let rh = 28.0; let (_, _, x0, pw) = pick_layout(w, true, m.set.is_some()); let y0 = BAR_H + 56.0; let ph = settings_panel_h(m, h); let n = fontpick_rows(ph);
+        let rh = 28.0; let (_, _, x0, pw) = pick_layout(w, true, m.set.is_some(), side_w(m)); let y0 = BAR_H + 56.0; let ph = settings_panel_h(m, h); let n = fontpick_rows(ph);
         let pr = rect(x0, y0, x0 + pw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
         self.line(if mono { "ターミナルのフォント" } else { "画面の文字のフォント" }, &g.ui_b, rect(x0 + 16.0, y0 + 12.0, x0 + pw - 60.0, y0 + 34.0), th.text);
         self.button("閉じる", rect(x0 + pw - 50.0, y0 + 10.0, x0 + pw - 14.0, y0 + 34.0), th.acc, false, Act::FontClose);
@@ -1834,15 +1916,17 @@ impl Frame<'_> {
     /// prod68: a settings choice as a list, drawn like the font picker (same panel, rows, marks, 閉じる)
     unsafe fn draw_optpick(&mut self, m: &Model, row: usize, w: f32, h: f32) {
         let (th, g) = (self.th, self.g); let (title, opts, cur) = opt_list(m, row, th.name);
-        let rh = 28.0; let (_, _, x0, pw) = pick_layout(w, true, m.set.is_some()); let y0 = BAR_H + 56.0; let ph = settings_panel_h(m, h);
+        let rh = 28.0; let (_, _, x0, pw) = pick_layout(w, true, m.set.is_some(), side_w(m)); let y0 = BAR_H + 56.0; let ph = settings_panel_h(m, h);
         let pr = rect(x0, y0, x0 + pw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
         self.line(title, &g.ui_b, rect(x0 + 16.0, y0 + 12.0, x0 + pw - 60.0, y0 + 34.0), th.text);
         self.button("閉じる", rect(x0 + pw - 50.0, y0 + 10.0, x0 + pw - 14.0, y0 + 34.0), th.acc, false, Act::FontClose);
-        for (k, (lab, id)) in opts.iter().enumerate() {
-            let rr = rect(x0 + 10.0, y0 + 46.0 + rh * k as f32, x0 + pw - 10.0, y0 + 46.0 + rh * (k + 1) as f32); let on = *id == cur;
+        let vis = fontpick_rows(ph); let top = m.opt_top.min(opts.len().saturating_sub(vis)); // prod138: a long list (the model names) scrolls
+        let defined = workers::enabled(&m.cfg);
+        for (k, (lab, id)) in opts.iter().enumerate().skip(top).take(vis).map(|(i, o)| (i - top, o)) {
+            let rr = rect(x0 + 10.0, y0 + 46.0 + rh * k as f32, x0 + pw - 10.0, y0 + 46.0 + rh * (k + 1) as f32); let on = if row == 12 { Agent::from_name(id).is_some_and(|a| defined.contains(&a)) } else { *id == cur };
             self.line(&format!("{} {}", if on { "●" } else { "○" }, lab), &g.ui_s, rect(rr.left + 8.0, rr.top + 3.0, rr.right - 4.0, rr.bottom), if on { th.text } else { th.soft });
             if on { self.dotrect(rr, th.text); }
-            self.hits.push(Hit { r: rr, a: Act::PickFont(k) });
+            self.hits.push(Hit { r: rr, a: Act::PickFont(top + k) });
         }
         self.hits.push(Hit { r: pr, a: Act::Nop }); if m.set.is_none() { self.hits.push(Hit { r: rect(0.0, 0.0, w, h), a: Act::FontClose }); }
     }
@@ -1852,10 +1936,10 @@ impl Frame<'_> {
     unsafe fn draw_keypick(&mut self, m: &Model, w: f32, h: f32) {
         let Some(sel) = m.keypick else { return };
         let (th, g) = (self.th, self.g);
-        let (mut x0, mut pw) = { let (_, _, x, p) = pick_layout(w, true, m.set.is_some()); (x, p) };
+        let (mut x0, mut pw) = { let (_, _, x, p) = pick_layout(w, true, m.set.is_some(), side_w(m)); (x, p) };
         // prod95: at a zoomed / narrow window the settings panel and this list cannot sit side by side (the pair would
         // run off the right edge). The list then centres alone and covers the panel - it is drawn second and owns clicks.
-        if m.set.is_some() && x0 + pw > w - 4.0 { let (_, _, x, p) = pick_layout(w, true, false); x0 = x; pw = p; }
+        if m.set.is_some() && x0 + pw > w - 4.0 { let (_, _, x, p) = pick_layout(w, true, false, side_w(m)); x0 = x; pw = p; }
         let y0 = BAR_H + 56.0; let ph = settings_panel_h(m, h);
         let pr = rect(x0, y0, x0 + pw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
         self.line("キー割り当て", &g.ui_b, rect(x0 + 16.0, y0 + 12.0, x0 + pw - 60.0, y0 + 34.0), th.text);
@@ -1887,11 +1971,116 @@ impl Frame<'_> {
         self.hits.push(Hit { r: pr, a: Act::Nop });
         if m.set.is_none() { self.hits.push(Hit { r: rect(0.0, 0.0, w, h), a: Act::KeyClose }); }
     }
+    /// prod139: one icon cell (hit area = the cell); `on` frames it
+    unsafe fn icell(&mut self, r: D2D_RECT_F, ic: &[&str; 7], col: u32, on: bool, act: Act) {
+        self.px_icon(ic, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, col); if on { self.dotrect(r, self.th.text); } self.hits.push(Hit { r, a: act });
+    }
+    /// prod139: the template editor - the list of templates (★ = the default) on top, the selected one's fields below. Built-ins are shown but read-only.
+    unsafe fn draw_tpl(&mut self, m: &Model, w: f32, h: f32) {
+        let Some(tu) = &m.tpl else { return };
+        let (th, g) = (self.th, self.g); let c = &m.cfg;
+        let (mut x0, mut pw) = { let (_, _, x, p) = pick_layout(w, true, m.set.is_some(), side_w(m)); (x, p) }; if pw < 400.0 { let (_, _, x, p) = pick_layout(w, true, false, side_w(m)); x0 = x; pw = p; } // a narrow / zoomed window: the editor centres alone over the settings panel, like the keybinding list
+        let y0 = BAR_H + 56.0; let ph = settings_panel_h(m, h);
+        let pr = rect(x0, y0, x0 + pw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
+        self.line("テンプレート", &g.ui_b, rect(x0 + 16.0, y0 + 12.0, x0 + pw - 190.0, y0 + 34.0), th.text);
+        self.button("閉じる", rect(x0 + pw - 50.0, y0 + 10.0, x0 + pw - 14.0, y0 + 34.0), th.acc, false, Act::FontClose);
+        let list = tpl_list(c); let sel = tu.sel.min(list.len().saturating_sub(1)); let editable = list.get(sel).is_some_and(|x| x.1);
+        let cx = x0 + pw - 50.0 - 14.0 - 32.0; // add / duplicate / delete, left of 閉じる (a gap keeps the minus from reading as another close)
+        self.icell(rect(cx - 64.0, y0 + 9.0, cx - 32.0, y0 + 35.0), &IC_ADD, th.text, false, Act::Ed(140));
+        self.icell(rect(cx - 32.0, y0 + 9.0, cx, y0 + 35.0), &IC_COPY, th.text, false, Act::Ed(141));
+        self.icell(rect(cx, y0 + 9.0, cx + 32.0, y0 + 35.0), &IC_MIN, if editable { th.text } else { th.dim }, tu.arm, if editable { Act::Ed(142) } else { Act::Nop });
+        let dn = tpl_default_name(c); let lrows = tpl_list_rows(ph); let top = tu.top.min(list.len().saturating_sub(lrows));
+        for k in 0..lrows {
+            let Some((t, ed)) = list.get(top + k) else { break }; let ed = *ed;
+            let idx = top + k; let rr = rect(x0 + 10.0, y0 + 44.0 + 26.0 * k as f32, x0 + pw - 10.0, y0 + 44.0 + 26.0 * (k + 1) as f32);
+            let name = t["name"].as_str().unwrap_or(""); let isdef = ed && name == dn;
+            self.line(&format!("{}{}", name, if ed { String::new() } else { "（組み込み）".to_string() }), &g.ui_s, rect(rr.left + 30.0, rr.top + 4.0, rr.right - 100.0, rr.bottom), if idx == sel { th.text } else if ed { th.soft } else { th.dim });
+            self.line(&format!("{}{}", workers::label(tpl_agent(t)), if t["orchestrate"] == true { " 司令塔" } else { "" }), &g.mono_s, rect(rr.right - 98.0, rr.top + 5.0, rr.right - 6.0, rr.bottom), th.dim);
+            if idx == sel { self.dotrect(rr, th.text); }
+            if ed { let sr = rect(rr.left, rr.top, rr.left + 26.0, rr.bottom); self.line(if isdef { "★" } else { "☆" }, &g.ui_s, rect(sr.left + 6.0, sr.top + 4.0, sr.right, sr.bottom), if isdef { th.text } else { th.dim }); self.hits.push(Hit { r: sr, a: Act::Ed(200 + idx.min(99)) }); } // the star's hit goes first: the first hit under the pointer wins
+            self.hits.push(Hit { r: rr, a: Act::Ed(idx.min(99)) });
+        }
+        let fy0 = y0 + 44.0 + 26.0 * lrows as f32 + 10.0; self.fill(rect(x0 + 10.0, fy0 - 5.0, x0 + pw - 10.0, fy0 - 4.0), th.hair);
+        if let Some((t, _)) = list.get(sel) {
+            let ag = tpl_agent(t); let claude = ag == Agent::Claude; let st = m.set.as_ref();
+            let lw = 100.0; let mut y = fy0;
+            let label = |me: &Self, y: f32, s: &str| me.line(s, &g.ui_s, rect(x0 + 16.0, y + 5.0, x0 + 16.0 + lw, y + 26.0), th.dim);
+            let field = |me: &mut Self, y: f32, id: usize, val: String| {
+                let rr = rect(x0 + 16.0 + lw, y + 1.0, x0 + pw - 14.0, y + 27.0); let editing = st.is_some_and(|s| s.edit == Some(id));
+                let shown = if editing { format!("{}▏", st.map(|s| s.buf.as_str()).unwrap_or("")) } else { val };
+                me.line(&shown, &g.mono_s, rect(rr.left + 6.0, rr.top + 4.0, rr.right - 4.0, rr.bottom), if editing { th.text } else if editable { th.soft } else { th.dim });
+                me.dotrect(rr, if editing { th.text } else { th.hair }); if editable { me.hits.push(Hit { r: rr, a: Act::Ed(id) }); } };
+            label(self, y, "名前"); field(self, y, 100, jstr_or(&t["name"])); y += 28.0;
+            label(self, y, "エージェント");
+            let cw = (pw - 30.0 - lw) / 4.0; let defd = workers::enabled(c);
+            for (k, a) in workers::ALL.iter().enumerate() { let rr = rect(x0 + 16.0 + lw + cw * k as f32, y + 1.0, x0 + 16.0 + lw + cw * (k + 1) as f32 - 3.0, y + 27.0); let on = *a == ag; let can = defd.contains(a) && editable;
+                self.line(&format!("{}{}", if on { "● " } else { "○ " }, workers::label(*a)), &g.ui_s, rect(rr.left + 4.0, rr.top + 4.0, rr.right, rr.bottom), if on { th.text } else if can { th.soft } else { th.dim });
+                if on { self.dotrect(rr, th.text); } if can { self.hits.push(Hit { r: rr, a: Act::Ed(110 + k) }); } }
+            y += 28.0;
+            if claude { label(self, y, "コマンド"); field(self, y, 101, t["command"].as_str().unwrap_or("claude").to_string()); y += 28.0; }
+            label(self, y, "引数"); field(self, y, 102, workers::args_join(&tpl_args(t))); y += 28.0;
+            label(self, y, "作業フォルダ"); field(self, y, 103, opt_text(t["cwd"].as_str().unwrap_or(""), "（既定の作業フォルダ）")); y += 28.0;
+            label(self, y, "権限");
+            let pc = (pw - 30.0 - lw) / TPL_PERMS.len() as f32; let cur = t["permission_mode"].as_str().unwrap_or("");
+            for (k, (lab, v)) in TPL_PERMS.iter().enumerate() { let rr = rect(x0 + 16.0 + lw + pc * k as f32, y + 1.0, x0 + 16.0 + lw + pc * (k + 1) as f32 - 3.0, y + 27.0); let on = *v == cur;
+                self.line(*lab, &g.ui_s, rect(rr.left + 4.0, rr.top + 4.0, rr.right, rr.bottom), if on { th.text } else if editable { th.soft } else { th.dim });
+                if on { self.dotrect(rr, th.text); } if editable { self.hits.push(Hit { r: rr, a: Act::Ed(120 + k) }); } }
+            y += 28.0;
+            if claude {
+                label(self, y, "アドバイザー"); field(self, y, 104, opt_text(t["advisor"].as_str().unwrap_or(""), "（なし）")); y += 28.0;
+                label(self, y, "司令塔");
+                let rr = rect(x0 + 16.0 + lw, y + 1.0, x0 + pw - 14.0, y + 27.0); let on = t["orchestrate"] == true;
+                self.line(if on { "● 司令塔として使う（作業を子ワーカーへ振り分ける）" } else { "○ 司令塔として使わない" }, &g.ui_s, rect(rr.left + 6.0, rr.top + 4.0, rr.right, rr.bottom), if on { th.text } else if editable { th.soft } else { th.dim });
+                if on { self.dotrect(rr, th.text); } if editable { self.hits.push(Hit { r: rr, a: Act::Ed(130) }); } y += 28.0;
+            }
+            let hint = if editable { "文字欄はクリックして入力、Enter で保存、Esc で取消。★ で既定のテンプレートにします。" } else { "組み込みは書き換えられません。複製（右上）すると編集できるコピーができます。" };
+            if y + 20.0 <= y0 + ph { self.line(hint, &g.mono_s, rect(x0 + 16.0, y + 6.0, x0 + pw - 10.0, y + 26.0), th.dim); }
+        }
+        self.hits.push(Hit { r: pr, a: Act::Nop });
+    }
+    /// prod139: pairing a phone. A QR of the host's one-time address (drawn as squares, white on dark themes too: scanners need that contrast), and the paired devices with a revoke cell each.
+    unsafe fn draw_pair(&mut self, m: &Model, w: f32, h: f32) {
+        let Some(pu) = &m.pairp else { return };
+        let (th, g) = (self.th, self.g); let r = &m.cfg["_remote"];
+        let (mut x0, mut pw) = { let (_, _, x, p) = pick_layout(w, true, m.set.is_some(), side_w(m)); (x, p) }; if pw < 400.0 { let (_, _, x, p) = pick_layout(w, true, false, side_w(m)); x0 = x; pw = p; }
+        let y0 = BAR_H + 56.0; let ph = settings_panel_h(m, h);
+        let pr = rect(x0, y0, x0 + pw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
+        self.line("スマホのペアリング", &g.ui_b, rect(x0 + 16.0, y0 + 12.0, x0 + pw - 60.0, y0 + 34.0), th.text);
+        self.button("閉じる", rect(x0 + pw - 50.0, y0 + 10.0, x0 + pw - 14.0, y0 + 34.0), th.acc, false, Act::FontClose);
+        let mut y = y0 + 46.0; let running = r["running"] == true;
+        if !running { self.line("スマホ連携が動いていません。設定の「スマホ連携」をオンにしてから開いてください。", &g.ui_s, rect(x0 + 16.0, y, x0 + pw - 12.0, y + 20.0), th.soft);
+            if let Some(e) = r["error"].as_str().filter(|e| !e.is_empty()) { self.line(e, &g.mono_s, rect(x0 + 16.0, y + 22.0, x0 + pw - 12.0, y + 42.0), th.dim); } y += 52.0; }
+        else {
+            let expired = pu.at != 0 && now_ms().saturating_sub(pu.at) > PAIR_TTL_MS;
+            match hachiware::remote::qr_modules(&pu.url) {
+                Ok((side, dark)) if !pu.url.is_empty() => {
+                    let quiet = 4usize; let tot = side + quiet * 2; let cell = (((ph - 46.0 - 150.0).min(pw - 40.0) / tot as f32).floor()).clamp(2.0, 6.0);
+                    let qx = x0 + (pw - cell * tot as f32) / 2.0; let qr = rect(qx, y, qx + cell * tot as f32, y + cell * tot as f32);
+                    self.fill(qr, 0xffffff);
+                    for yy in 0..side { let mut xx = 0; while xx < side { if dark[yy * side + xx] { let s0 = xx; while xx < side && dark[yy * side + xx] { xx += 1; }
+                        self.fill(rect(qx + cell * (quiet + s0) as f32, y + cell * (quiet + yy) as f32, qx + cell * (quiet + xx) as f32, y + cell * (quiet + yy + 1) as f32), 0x000000); } else { xx += 1; } } }
+                    if expired { self.fill(qr, mix(th.bg, 0xffffff, 0.12)); self.line("期限切れです。右の更新で作り直します", &g.ui_s, rect(qr.left + 12.0, qr.top + qr.bottom.min(qr.top + 40.0) - qr.top, qr.right - 8.0, qr.bottom), th.text); }
+                    y = qr.bottom + 8.0;
+                    self.icell(rect(x0 + pw - 44.0, y0 + 44.0, x0 + pw - 14.0, y0 + 72.0), &IC_UNDO, th.text, false, Act::Ed(150));
+                }
+                _ => { self.line("QR を作っています…", &g.ui_s, rect(x0 + 16.0, y, x0 + pw - 12.0, y + 20.0), th.soft); y += 28.0; }
+            }
+            self.line("スマホのカメラで読み取ります。120 秒で期限切れ、1回だけ有効です。", &g.mono_s, rect(x0 + 16.0, y, x0 + pw - 12.0, y + 20.0), th.dim); y += 28.0;
+        }
+        let devs = r["devices"].as_array().cloned().unwrap_or_default();
+        self.line(&format!("ペアリング済みの機器（{} 台）", devs.len()), &g.ui_s, rect(x0 + 16.0, y, x0 + pw - 12.0, y + 20.0), th.text); y += 24.0;
+        for (k, d) in devs.iter().enumerate().take(((y0 + ph - y - 8.0) / 28.0).floor().max(0.0) as usize) {
+            let rr = rect(x0 + 10.0, y, x0 + pw - 10.0, y + 26.0);
+            self.line(d["name"].as_str().unwrap_or("（名前なし）"), &g.ui_s, rect(rr.left + 8.0, rr.top + 4.0, rr.right - 40.0, rr.bottom), th.soft); self.dotrect(rr, th.hair);
+            self.icell(rect(rr.right - 32.0, rr.top, rr.right - 4.0, rr.bottom), &IC_X, th.text, false, Act::Ed(160 + k.min(39))); y += 28.0;
+        }
+        self.hits.push(Hit { r: pr, a: Act::Nop });
+    }
     /// prod45/78: the session card's menu (opened by the dots or a right click): 分岐 (known Claude id) and アーカイブ.
     /// prod127 / prod130: the "+ 選ぶ" popup - the independent picks (司令塔, permission, model, effort) and 作成. Replaces the old one-tap CLI list.
     unsafe fn draw_agent_menu(&mut self, m: &Model, w: f32, h: f32) {
         if !m.agent_menu { return; }
-        let dr = self.hits.iter().filter(|hh| matches!(hh.a, Act::AgentMenu)).max_by(|a, b| a.r.top.total_cmp(&b.r.top)).map(|hh| hh.r) /* the dot look has its door at the list foot, the others in the header */.unwrap_or(rect(SIDEBAR_W - 178.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0));
+        let dr = self.hits.iter().filter(|hh| matches!(hh.a, Act::AgentMenu)).max_by(|a, b| a.r.top.total_cmp(&b.r.top)).map(|hh| hh.r) /* the dot look has its door at the list foot, the others in the header */.unwrap_or_else(|| top_btn(3));
         // prod134: icons only - one row of icon cells per axis (the hover names each one); the chosen cell is framed, a disabled axis (non-Claude) is dim and takes no click
         let (th, _g) = (self.th, self.g); let (mw, cw, rh) = (262.0f32, 40.0f32, 34.0f32); let np = m.np; let cl = np.claude();
         let ph = 12.0 + rh * 5.0 + 3.0 * 10.0 + 6.0;
@@ -1907,7 +2096,7 @@ impl Frame<'_> {
         let gx = x0 + 12.0;
         cell(self, gx, y, np.orch && cl, cl, Act::NewOrchTog, &|me, cx, cy, c| me.px_icon(&IC_ORCH, cx, cy, c)); y += rh + 10.0;
         for (k, o) in PERM_PICKS.iter().enumerate() { cell(self, gx + cw * k as f32, y, np.perm == k, true, Act::NewPerm(k), &|me, cx, cy, c| me.px_icon(Self::perm_icon(o), cx, cy, c)); } y += rh + 10.0;
-        for (k, (_, ag, md)) in NEW_MODELS.iter().enumerate() { cell(self, gx + cw * k as f32, y, np.mk == k, true, Act::NewMk(k), &|me, cx, cy, c| me.px_icon(Self::model_icon(ag, md), cx, cy, c)); } y += rh + 10.0;
+        for (pos, k) in new_model_idx(&m.cfg).into_iter().enumerate() { let (_, ag, md) = NEW_MODELS[k]; cell(self, gx + cw * pos as f32, y, np.mk == k, true, Act::NewMk(k), &|me, cx, cy, c| me.px_icon(Self::model_icon(ag, md), cx, cy, c)); } y += rh + 10.0;
         for k in 0..=EFFORT_PICKS.len() { cell(self, gx + cw * k as f32, y, np.eff == k, cl, Act::NewEff(k), &|me, cx, cy, c| if k == 0 { me.px_icon(&IC_RING, cx, cy, c) } else { me.effort5(cx, cy, k, c) }); } y += rh + 6.0;
         let gr = rect(x0 + mw - 12.0 - 56.0, y, x0 + mw - 12.0, y + rh - 4.0); self.button("作成", gr, th.acc, false, Act::NewGo);
         self.hits.push(Hit { r: pr, a: Act::Nop }); self.hits.push(Hit { r: rect(0.0, 0.0, w, h), a: Act::MenuClose });
@@ -2130,19 +2319,18 @@ impl Frame<'_> {
         if m.board { self.draw_board(m, w, h); } else {
         self.fill(rect(0.0, BAR_H + 1.0, SIDEBAR_W, h), th.side);
         self.line("SESSIONS", &g.mono_s, rect(18.0, BAR_H + 8.0, 160.0, BAR_H + 24.0), if m.connected { th.dim } else { th.bad });
-        if !m.connected { self.lamp(Kind::Error, 0, 110.0, BAR_H + 16.0, 2.0, th.bad); } // prod136: no host = a red error lamp after the heading (was the words "ホスト未接続…")
-        self.button("＋ 新規", rect(SIDEBAR_W - 86.0, BAR_H + 4.0, SIDEBAR_W - 16.0, BAR_H + 28.0), th.acc, false, Act::New);
-        self.button("＋ 選ぶ", if th.dot { rect(SIDEBAR_W - 178.0, BAR_H + 4.0, SIDEBAR_W - 92.0, BAR_H + 28.0) } else { rect(SIDEBAR_W - 142.0, BAR_H + 4.0, SIDEBAR_W - 90.0, BAR_H + 28.0) }, th.acc, false, Act::AgentMenu); // prod124 / prod127: the door of the model / permission / 司令塔 picker
-        if !th.dot { self.button("司令塔", rect(SIDEBAR_W - 202.0, BAR_H + 4.0, SIDEBAR_W - 146.0, BAR_H + 28.0), th.acc, false, Act::NewOrch); } // prod120 (the dot look has its own door in the list foot)
-        if th.dot { // prod36's place, prod39's meaning: the box toggles the archive list INSIDE this pane (closed box = collapsed,
+        if !m.connected { self.lamp(Kind::Error, 0, 76.0, BAR_H + 16.0, 2.0, th.bad); } // prod136 / prod137: no host = a red error lamp after the heading; sits left of the fixed icon slots
+        self.button("＋ 新規", top_btn(0), th.acc, false, Act::New);
+        self.button("＋ 選ぶ", top_btn(3), th.acc, false, Act::AgentMenu); // prod124 / prod127: the door of the model / permission / 司令塔 picker
+        if !th.dot { self.button("司令塔", top_btn(1), th.acc, false, Act::NewOrch); } // prod120 (the dot look has its own door in the list foot)
+        if th.dot { // prod36's place, prod39's meaning: the box toggles the archive list INSIDE this pane (collapsed box = closed,
             // lifted lid in emerald = expanded; press again to collapse). The full search screen moved onto the section's own header.
             let open = m.arch_open;
-            self.button(if open { "アーカイブ中" } else { "アーカイブ" }, rect(SIDEBAR_W - 88.0, BAR_H + 4.0, SIDEBAR_W - 54.0, BAR_H + 28.0), if open { th.ring } else { th.acc }, false, if open { Act::ArchShut } else { Act::ArchOpen });
-            self.button("Board", board_btn(), th.acc, false, Act::BoardToggle); // prod59: the lane view; the same cell holds the "back" button while it is on
+            self.button(if open { "アーカイブ中" } else { "アーカイブ" }, top_btn(1), if open { th.ring } else { th.acc }, false, if open { Act::ArchShut } else { Act::ArchOpen });
         }
+        self.button("Board", board_btn(), th.acc, false, Act::BoardToggle); // prod59 / prod137: the lane view in every theme; the same cell holds the "back" button while it is on
         let nun = m.sessions.values().filter(|s| s.unread > 0).count();
-        let chip_sh = if th.dot { 38.0 } else { 0.0 }; // the Board button took the cell left of the archive box
-        if nun > 0 { self.button(&format!("未読 {nun}"), rect(SIDEBAR_W - 164.0 - chip_sh, BAR_H + 4.0, SIDEBAR_W - 94.0 - chip_sh, BAR_H + 28.0), if th.dot { th.acc } else { th.wait }, false, Act::JumpUnread); } // 3.9: Ctrl+J does the same
+        if nun > 0 { self.button(&format!("未読 {nun}"), top_btn(4), if th.dot { th.acc } else { th.wait }, false, Act::JumpUnread); } // 3.9: Ctrl+J does the same
         let top0 = BAR_H + 36.0;
         let (vb, smax) = side_geom(m, h); let y0 = top0 - m.side_scroll.clamp(0.0, smax);
         let (h0, mut y) = (self.hits.len(), y0);
@@ -3042,6 +3230,17 @@ fn opt_list(m: &Model, row: usize, th_name: &str) -> (&'static str, Vec<(String,
         9 => ("画面全体のズーム", ZOOM_STEPS.iter().map(|z| (format!("{z}%"), z.to_string())).collect(), m.ui_zoom.to_string()), // prod71: the same ladder Ctrl+wheel walks; nothing else on this screen changes
         10 => ("音声入力のモデル", [hachiware::voice::Kind::Light, hachiware::voice::Kind::High].iter().map(|k| (k.label().to_string(), k.id().to_string())).collect(), voice_kind(c).id().to_string()), // prod80: 軽量 / 高精度, the same list picker as every other choice row
         11 => ("リモートサーバーを自動起動する", vec![("オフ".into(), "false".into()), ("オン".into(), "true".into())], (c["remote"]["autostart"] == true).to_string()), // prod115
+        12 => ("子ワーカー（クリックでオン・オフ）", workers::ALL.iter().map(|a| (format!("{}　{}", workers::label(*a), detect_lamp(c, *a)), a.name().to_string())).collect(), String::new()), // prod138: on/off is drawn per row (draw_optpick), `cur` is unused
+        18 => ("既定のテンプレート", std::iter::once(("先頭のテンプレート（指定しない）".to_string(), String::new())).chain(c["templates"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).map(|n| (n.to_string(), n.to_string()))).collect(), c["default_template"].as_str().unwrap_or("").to_string()),
+        19 => ("既定のモデル", std::iter::once(("指定なし（Claude Code の既定）".to_string(), String::new())).chain(MODEL_PICKS.iter().map(|k| (k.to_string(), k.to_string()))).collect(), c["default_model"].as_str().unwrap_or("").to_string()),
+        20 => ("既定のエフォート", std::iter::once(("指定なし（Claude Code の既定）".to_string(), String::new())).chain(EFFORT_PICKS.iter().map(|k| (k.to_string(), k.to_string()))).collect(), c["default_effort"].as_str().unwrap_or("").to_string()),
+        22 => ("スマホ連携（リモートサーバー）", vec![("オフ".into(), "false".into()), ("オン".into(), "true".into())], (c["remote"]["enabled"] == true).to_string()),
+        13..=15 => { let a = WORKER_CLIS[row - 13]; let cur = workers::model_for(c, a);
+            let mut v: Vec<(String, String)> = vec![("そのCLIの設定に従う（既定）".into(), String::new())];
+            let found: Vec<String> = c["_detect"]["agents"][a.name()]["models"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+            if !cur.is_empty() && !found.contains(&cur) { v.push((format!("{cur}（設定済み）"), cur.clone())); }
+            v.extend(found.into_iter().map(|x| (x.clone(), x)));
+            (match a { Agent::OpenCode => "OpenCode のモデル", Agent::Codex => "Codex のモデル", _ => "Antigravity のモデル" }, v, cur) }
         _ => ("Board: 右のチャット画面を外側クリックで閉じる", vec![("オフ".into(), "false".into()), ("オン".into(), "true".into())], c["board_outside_close"].as_bool().unwrap_or(true).to_string()),
     }
 }
@@ -3056,6 +3255,11 @@ unsafe fn apply_opt(app: &mut App, h: HWND, row: usize, id: &str) {
         9 => { app.m.ui_zoom = id.parse().unwrap_or(100); req_bg(json!({"cmd":"config_set","ui_zoom":app.m.ui_zoom})); if !h.0.is_null() { let _ = InvalidateRect(Some(h), None, false); } }
         10 => { req_bg(json!({"cmd":"config_set","voice_model":id})); req_bg_reply(json!({"cmd":"config_get"})); } // prod80: the next recording uses it; a model that is not on disk is asked for at the mic button
         11 => { req_bg(json!({"cmd":"remote_autostart","enabled":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); } // prod115: the host registers / removes the Windows logon entry
+        18 => { req_bg(json!({"cmd":"config_set","default_template":id})); req_bg_reply(json!({"cmd":"config_get"})); } // prod139: "" = the first template
+        19 => { req_bg(json!({"cmd":"config_set","default_model":id})); req_bg_reply(json!({"cmd":"config_get"})); }
+        20 => { req_bg(json!({"cmd":"config_set","default_effort":id})); req_bg_reply(json!({"cmd":"config_get"})); }
+        22 => { req_bg(json!({"cmd":"remote_set","enabled":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); } // prod139: switches the server now (the logon autostart is row 11)
+        13..=15 => { req_bg(json!({"cmd":"config_set","worker_model":{"agent":WORKER_CLIS[row - 13].name(),"model":id}})); req_bg_reply(json!({"cmd":"config_get"})); } // prod138: "" = back to the CLI's own model
         _ => { req_bg(json!({"cmd":"config_set","board_outside_close":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); }
     }
 }
@@ -3071,11 +3275,78 @@ unsafe fn choose_folder(owner: HWND) -> Option<String> {
 }
 /// prod20 #4: a click on a settings row. Cycling rows save at once (the user just changed them); text rows open an editor and save on Enter.
 unsafe fn settings_row(app: &mut App, _h: HWND, i: usize) { // prod71: no row needs the window handle now (the zoom row saves through apply_opt)
-    app.m.fontpick = None; app.m.optpick = None; app.m.keypick = None; app.m.key_rec = false; // prod69 / prod95: picking another row swaps the list beside the panel
+    app.m.fontpick = None; app.m.optpick = None; app.m.keypick = None; app.m.key_rec = false; app.m.tpl = None; app.m.pairp = None; // prod69 / prod95: picking another row swaps the list beside the panel
     match i {
         6 | 7 => { if app.m.fonts.is_empty() { app.m.fonts = list_fonts(&app.g.dw); } app.m.fontpick = Some((i == 7, 0)); app.m.dirty = true; }
-        0 | 1 | 2 | 5 | 8 | 9 | 10 | 11 => { app.m.optpick = Some(i); } // prod68: a list, not a cycle (prod71 adds the zoom row)
+        0 | 1 | 2 | 5 | 8 | 9 | 10 | 11 | 18 | 19 | 20 | 22 => { app.m.optpick = Some(i); }
+        17 => do_act(app, _h, Act::KeyOpen), // prod139: the keybinding list has its own row now (the keyboard icon in the header stays too)
+        21 => { let def = tpl_default_name(&app.m.cfg); let sel = app.m.cfg["templates"].as_array().and_then(|a| a.iter().position(|t| t["name"] == def.as_str())).unwrap_or(0); app.m.tpl = Some(TplUi { sel, top: 0, arm: false }); if let Some(st) = app.m.set.as_mut() { st.edit = None; } }
+        23 => { app.m.pairp = Some(PairUi::default()); if app.m.cfg["_remote"]["running"] == true { req_bg_reply(json!({"cmd":"remote_pair"})); } }
+        24 | 25 | 26 | 27 | 28 => { let c = &app.m.cfg; let cur = match i { 24 => jstr_or(&c["title_llm"]["model"]), 25 => jstr_or(&c["summary_claude_cmd"]), 26 => jstr_or(&c["usage_anchor_5h"]), 27 => jstr_or(&c["usage_anchor_week"]), _ => c["remote"]["port"].as_u64().unwrap_or(hachiware::remote::DEFAULT_PORT as u64).to_string() }; app.m.set = Some(SetUi { edit: Some(i), buf: cur }); } // prod68: a list, not a cycle (prod71 adds the zoom row)
+        12 => { app.m.optpick = Some(i); app.m.opt_top = 0; req_bg(json!({"cmd":"workers_detect"})); req_bg_reply(json!({"cmd":"config_get"})); } // prod138: a fresh look runs behind; the lamps update on the next read
+        13..=15 => { app.m.optpick = Some(i); app.m.opt_top = 0; }
+        16 => { let cur = workers::policy(&app.m.cfg); app.m.set = Some(SetUi { edit: Some(i), buf: cur }); }
         3 | 4 => { let cur = if i == 3 { jstr(&app.m.cfg["title_llm"]["url"]) } else { jstr(&app.m.cfg["default_cwd"]) }; app.m.set = Some(SetUi { edit: Some(i), buf: cur }); }
+        _ => {}
+    }
+    app.m.dirty = true;
+}
+/// prod139: list rows the template editor shows (the rest scrolls); the fields below it keep their room
+fn tpl_list_rows(ph: f32) -> usize { (((ph - 46.0 - 8.0 * 28.0 - 62.0) / 26.0).floor().max(2.0) as usize).min(6) }
+fn ed_tip(m: &Model, i: usize) -> Option<String> {
+    Some(match i {
+        110..=113 => format!("エージェント: {}", workers::label(workers::ALL[i - 110])),
+        120..=124 => format!("権限: {}", TPL_PERMS[i - 120].0),
+        130 => "司令塔として使う（Claude のみ）".into(),
+        140 => "テンプレートを追加".into(), 141 => "選んだテンプレートを複製（組み込みも複製して編集できる）".into(),
+        142 => if m.tpl.as_ref().is_some_and(|t| t.arm) { "もう一度押すと削除".into() } else { "選んだテンプレートを削除".into() },
+        150 => "QR を作り直す（120 秒で期限切れ・1回だけ使える）".into(),
+        160..=199 => "この機器のペアリングを取り消す".into(),
+        200..=299 => "このテンプレートを既定にする".into(),
+        _ => return None,
+    })
+}
+/// the selected template when it is editable (stored in config.json): (its current name, the template as stored)
+fn tpl_selected(m: &Model) -> Option<(String, Value)> {
+    let sel = m.tpl.as_ref()?.sel; let (t, ed) = tpl_list(&m.cfg).get(sel)?.clone(); if !ed { return None; }
+    Some((t["name"].as_str().unwrap_or("").to_string(), t))
+}
+fn tpl_send(app: &mut App, orig: &str, t: Value) { req_bg(json!({"cmd":"launch_tpl_save","template":t,"orig":orig,"ui_token":ui_token()})); req_bg_reply(json!({"cmd":"config_get"})); app.m.dirty = true; }
+/// Enter in a text field of the template editor (ids 100 name / 101 command / 102 args / 103 cwd / 104 advisor)
+fn tpl_text_commit(app: &mut App, id: usize, v: &str) {
+    let Some((orig, mut t)) = tpl_selected(&app.m) else { return };
+    match id {
+        100 => { if v.is_empty() { notify("テンプレート名は空にできません".into()); return; } t["name"] = v.into(); }
+        101 => { t["command"] = v.into(); }
+        102 => match workers::args_split(v) { Ok(a) => t["args"] = json!(a), Err(e) => { notify(format!("引数を読めません: {e}")); return; } },
+        103 => { if v.is_empty() { if let Some(o) = t.as_object_mut() { o.remove("cwd"); } } else { t["cwd"] = v.into(); } }
+        _ => { if v.is_empty() { if let Some(o) = t.as_object_mut() { o.remove("advisor"); } } else { t["advisor"] = v.into(); } }
+    }
+    tpl_send(app, &orig, t);
+}
+/// a click inside the template editor / pairing panel (numbers: see ed_tip and draw_tpl / draw_pair)
+unsafe fn ed_act(app: &mut App, i: usize) {
+    let c = app.m.cfg.clone(); let list = tpl_list(&c); let stored = tpl_stored(&c);
+    if i != 142 { if let Some(t) = app.m.tpl.as_mut() { t.arm = false; } }
+    match i {
+        0..=99 => { if let Some(t) = app.m.tpl.as_mut() { t.sel = i.min(list.len().saturating_sub(1)); } if let Some(st) = app.m.set.as_mut() { st.edit = None; } }
+        200..=299 => { if let Some((t, true)) = list.get(i - 200) { if let Some(n) = t["name"].as_str() { req_bg(json!({"cmd":"config_set","default_template":n})); req_bg_reply(json!({"cmd":"config_get"})); } } }
+        140 => { let names: Vec<&str> = c["templates"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect();
+            let name = (1..).map(|n| if n == 1 { "新しいテンプレート".to_string() } else { format!("新しいテンプレート {n}") }).find(|n| !names.contains(&n.as_str())).unwrap_or_default();
+            req_bg(json!({"cmd":"launch_tpl_save","template":{"name":name,"command":"claude","args":["--model","sonnet"]},"ui_token":ui_token()})); req_bg_reply(json!({"cmd":"config_get"}));
+            if let Some(t) = app.m.tpl.as_mut() { t.sel = stored; } }
+        141 => { if let Some((t, _)) = app.m.tpl.as_ref().and_then(|u| list.get(u.sel)) { req_bg(json!({"cmd":"launch_tpl_dup","name":t["name"]})); req_bg_reply(json!({"cmd":"config_get"})); if let Some(u) = app.m.tpl.as_mut() { u.sel = stored; } } }
+        142 => { let Some(u) = app.m.tpl.as_mut() else { return };
+            if !u.arm { u.arm = true; } else { u.arm = false;
+                if let Some((t, true)) = list.get(u.sel) { req_bg(json!({"cmd":"launch_tpl_del","name":t["name"]})); req_bg_reply(json!({"cmd":"config_get"})); u.sel = u.sel.saturating_sub(1); } } }
+        100..=104 => { if let Some((_, t)) = tpl_selected(&app.m) {
+            let cur = match i { 100 => jstr_or(&t["name"]), 101 => t["command"].as_str().unwrap_or("claude").to_string(), 102 => workers::args_join(&tpl_args(&t)), 103 => jstr_or(&t["cwd"]), _ => jstr_or(&t["advisor"]) };
+            app.m.set = Some(SetUi { edit: Some(i), buf: cur }); } }
+        110..=113 => { if let Some((orig, mut t)) = tpl_selected(&app.m) { let a = workers::ALL[i - 110]; if a == Agent::Claude { if let Some(o) = t.as_object_mut() { o.remove("agent"); } } else { t["agent"] = a.name().into(); } tpl_send(app, &orig, t); } }
+        120..=124 => { if let Some((orig, mut t)) = tpl_selected(&app.m) { let v = TPL_PERMS[i - 120].1; if v.is_empty() { if let Some(o) = t.as_object_mut() { o.remove("permission_mode"); } } else { t["permission_mode"] = v.into(); } tpl_send(app, &orig, t); } }
+        130 => { if let Some((orig, mut t)) = tpl_selected(&app.m) { if t["orchestrate"] == true { if let Some(o) = t.as_object_mut() { o.remove("orchestrate"); } } else { t["orchestrate"] = true.into(); } tpl_send(app, &orig, t); } }
+        150 => { if c["_remote"]["running"] == true { if let Some(p) = app.m.pairp.as_mut() { *p = PairUi::default(); } req_bg_reply(json!({"cmd":"remote_pair"})); } }
+        160..=199 => { if let Some(d) = c["_remote"]["devices"].as_array().and_then(|d| d.get(i - 160)) { req_bg(json!({"cmd":"remote_revoke","id":d["id"]})); req_bg_reply(json!({"cmd":"config_get"})); } }
         _ => {}
     }
     app.m.dirty = true;
@@ -3086,6 +3357,10 @@ unsafe fn settings_char(app: &mut App, h: HWND, c: char) {
     match (st.edit, c) {
         (_, '\u{1b}') => { if st.edit.is_some() { st.edit = None } else { app.m.set = None } }
         (Some(i), '\r') => { let v = st.buf.trim().to_string(); st.edit = None;
+            if (100..110).contains(&i) { tpl_text_commit(app, i, &v); return; } // prod139: a field of the template editor
+            if i == 28 { match v.parse::<u64>() { Ok(p) if (1024..=65535).contains(&p) => req_bg(json!({"cmd":"remote_set","port":p})), _ => notify("ポートは 1024〜65535 の数字で入力してください".into()) } } else // prod139
+            if let Some(k) = match i { 24 => Some("title_llm_model"), 25 => Some("summary_claude_cmd"), 26 => Some("usage_anchor_5h"), 27 => Some("usage_anchor_week"), _ => None } { req_bg(json!({"cmd":"config_set", (k): v})); } else // prod139: "" puts the key back to its built-in default; the host checks the form
+            if i == 16 { req_bg(json!({"cmd":"config_set","worker_policy":v})); } else // prod138: an empty text is valid (= neutral routing)
             if i == 3 { req_bg(json!({"cmd":"config_set","title_llm_url":v})); } else if !v.is_empty() { req_bg(json!({"cmd":"config_set","default_cwd":v})); }
             req_bg_reply(json!({"cmd":"config_get"})); }
         (Some(_), '\u{8}') => { st.buf.pop(); }
@@ -3107,7 +3382,7 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
         // new session: default folder + default template (3.7 / 3.23). The reply arrives as a "select" event.
         Act::New => req_bg_reply(json!({"cmd":"new"})),
         Act::NewOrch => req_bg_reply(json!({"cmd":"new","agent":"orchestrator"})), // prod120
-        Act::AgentMenu => { if !app.m.agent_menu { app.m.np = NewPick { perm: app.m.cfg["default_permission_mode"].as_str().and_then(|m| PERM_PICKS.iter().position(|p| *p == m)).unwrap_or(0), ..Default::default() }; } app.m.agent_menu = !app.m.agent_menu; app.m.card_menu = None; app.m.menu = None; app.m.set = None; app.m.panel = false; app.m.dirty = true; }
+        Act::AgentMenu => { if !app.m.agent_menu { app.m.np = NewPick { perm: app.m.cfg["default_permission_mode"].as_str().and_then(|m| PERM_PICKS.iter().position(|p| *p == m)).unwrap_or(0), mk: new_model_idx(&app.m.cfg).first().copied().unwrap_or(0), ..Default::default() }; } app.m.agent_menu = !app.m.agent_menu; app.m.card_menu = None; app.m.menu = None; app.m.set = None; app.m.panel = false; app.m.dirty = true; }
         // prod127: model / permission / 司令塔 / 慎重 are separate picks; the popup stays open while they are chosen and 作成 sends them all at once
         Act::NewMk(i) => { app.m.np.mk = i; if !app.m.np.claude() { app.m.np.orch = false; app.m.np.eff = 0; } app.m.dirty = true; }
         Act::NewPerm(i) => { app.m.np.perm = i; app.m.dirty = true; }
@@ -3125,12 +3400,13 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
         Act::ArchBack => { if let Some(a) = app.m.arch.as_mut() { a.sel = None; a.dscroll = 0.0; } app.m.dirty = true; }
         Act::ArchNew(cwd) => { app.m.arch = None; app.m.dirty = true; req_bg_reply(json!({"cmd":"new","cwd":cwd})); }
         Act::Scene => { app.m.scene = app.m.scene.next(); req_bg(json!({"cmd":"config_set","scene":app.m.scene.name()})); } // 通常 -> 集中 -> 省電; written to the host config only now, by the user's own switch
-        Act::SetOpen => { app.m.set = Some(SetUi::default()); app.m.menu = None; app.m.panel = false; app.m.keypick = None; app.m.key_rec = false; app.m.dirty = true; req_bg_reply(json!({"cmd":"config_get"})); } // prod20 #4: re-read the host's config (async)
-        Act::SetClose => { app.m.set = None; app.m.fontpick = None; app.m.optpick = None; app.m.keypick = None; app.m.key_rec = false; app.m.dirty = true; }
+        Act::Ed(i) => ed_act(app, i),
+        Act::SetOpen => { app.m.set = Some(SetUi::default()); app.m.set_top = 0; app.m.tpl = None; app.m.pairp = None; app.m.menu = None; app.m.panel = false; app.m.keypick = None; app.m.key_rec = false; app.m.dirty = true; req_bg_reply(json!({"cmd":"config_get"})); } // prod20 #4: re-read the host's config (async)
+        Act::SetClose => { app.m.set = None; app.m.tpl = None; app.m.pairp = None; app.m.fontpick = None; app.m.optpick = None; app.m.keypick = None; app.m.key_rec = false; app.m.dirty = true; }
         Act::SetRow(i) => settings_row(app, hwnd, i),
         // prod95: keybindings. Opening the list never changes a key; a row arms recording (prod96 rows are view-only);
         // 既定に戻す clears the whole saved map, so every action falls back to its default.
-        Act::KeyOpen => { app.m.fontpick = None; app.m.optpick = None; app.m.keypick = Some(0); app.m.key_rec = false; app.m.key_top = 0; if let Some(st) = app.m.set.as_mut() { st.edit = None; } app.m.dirty = true; }
+        Act::KeyOpen => { app.m.fontpick = None; app.m.optpick = None; app.m.tpl = None; app.m.pairp = None; app.m.keypick = Some(0); app.m.key_rec = false; app.m.key_top = 0; if let Some(st) = app.m.set.as_mut() { st.edit = None; } app.m.dirty = true; }
         Act::KeyRow(i) => { if i < keys::SPECS.len() { app.m.keypick = Some(i); app.m.key_rec = keys::SPECS[i].phase == keys::Phase::Chat; app.m.dirty = true; } }
         Act::KeyResetAll => { let mut map = serde_json::Map::new(); keys::reset_all(&mut map); app.m.cfg["keybinds"] = Value::Object(map.clone());
             req_bg(json!({"cmd":"config_set","keybinds":map})); req_bg_reply(json!({"cmd":"config_get"})); app.m.key_rec = false; app.m.dirty = true; }
@@ -3139,7 +3415,11 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
         Act::ModelMenu(sid) => { app.m.menu = if app.m.menu == Some(sid) && !app.m.menu_perm && !app.m.menu_eff { None } else { Some(sid) }; app.m.menu_perm = false; app.m.menu_eff = false; app.m.set = None; app.m.panel = false; app.m.dirty = true; }
         Act::MenuClose => { app.m.menu = None; app.m.card_menu = None; app.m.agent_menu = false; app.m.dirty = true; }
         Act::CardMenu(id) => { app.m.card_menu = if app.m.card_menu == Some(id) { None } else { Some(id) }; app.m.menu = None; app.m.set = None; app.m.panel = false; app.m.dirty = true; } // prod45
-        Act::FontClose => { app.m.fontpick = None; app.m.optpick = None; app.m.dirty = true; }
+        Act::FontClose => { app.m.fontpick = None; app.m.optpick = None; app.m.tpl = None; app.m.pairp = None; if let Some(st) = app.m.set.as_mut() { if st.edit.is_some_and(|e| e >= 100) { st.edit = None; } } app.m.dirty = true; }
+        Act::PickFont(i) if app.m.optpick == Some(12) => { // prod138: toggle one worker; the list stays open. Never zero defined workers.
+            if let Some(a) = workers::ALL.get(i) { let mut on = workers::enabled(&app.m.cfg); if on.contains(a) { on.retain(|x| x != a); } else { on.push(*a); }
+                if on.is_empty() { notify("子ワーカーは1つ以上必要です".into()); } else { req_bg(json!({"cmd":"config_set","workers_enabled":on.iter().map(|x| x.name()).collect::<Vec<_>>()})); req_bg_reply(json!({"cmd":"config_get"})); } }
+            app.m.dirty = true; }
         Act::PickFont(i) if app.m.optpick.is_some() => { let row = app.m.optpick.take().unwrap_or(0); let (_, opts, _) = opt_list(&app.m, row, app.theme.name); if let Some((_, id)) = opts.get(i) { apply_opt(app, hwnd, row, id); } app.m.dirty = true; } // prod68
         Act::PickFont(i) => if let Some((mono, _)) = app.m.fontpick { // prod32: save the choice, apply it now (new text formats -> new cell size; the panes re-measure next frame)
             let name = if i == 0 { String::new() } else { app.m.fonts.get(i - 1).cloned().unwrap_or_default() }; let key = if mono { "mono_font" } else { "ui_font" };
@@ -3421,7 +3701,12 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if GetKeyState(VK_CONTROL.0 as i32) < 0 { // prod71: Ctrl+wheel = the WHOLE UI's zoom - one notch per step (up = larger), clamped at both ends; consumed here so it never scrolls a pane
                 app.m.ui_zoom = zoom_step(app.m.ui_zoom, if d > 0.0 { 1 } else { -1 }); req_bg(json!({"cmd":"config_set","ui_zoom":app.m.ui_zoom})); let _ = InvalidateRect(Some(h), None, false); app.m.dirty = true; return LRESULT(0); } // prod71: saved like every other setting, and the whole window redraws scaled now
             let z = app.m.z(); let (ptx, pty, lw, lh) = (pt.x as f32 / z, pt.y as f32 / z, (rc.right - rc.left) as f32 / z, ((rc.bottom - rc.top).max(1)) as f32 / z); // pointer and panels measured in LOGICAL px (÷1.0 at 100% leaves every value identical)
+            if app.m.set.is_some() { // prod139: over the settings panel the wheel scrolls its rows (a list beside it keeps the wheel when the pointer is over that list)
+                let (_, _, lx, _) = pick_layout(lw, app.m.picking(), true, side_w(&app.m));
+                if !app.m.picking() || ptx < lx { let max = settings_rows(&app.m).len().saturating_sub(settings_vis(&app.m, lh)); app.m.set_top = ((app.m.set_top as f32 - d * 2.0).round().max(0.0) as usize).min(max); app.m.dirty = true; return LRESULT(0); } }
+            if app.m.tpl.is_some() { let n = tpl_list(&app.m.cfg).len(); let max = n.saturating_sub(tpl_list_rows(settings_panel_h(&app.m, lh))); if let Some(t) = app.m.tpl.as_mut() { t.top = ((t.top as f32 - d).round().max(0.0) as usize).min(max); } app.m.dirty = true; return LRESULT(0); }
             if app.m.keypick.is_some() { let max = keypick_max(settings_panel_h(&app.m, lh)); app.m.key_top = ((app.m.key_top as f32 - d * 3.0).round().max(0.0) as usize).min(max); app.m.dirty = true; return LRESULT(0); } // prod95: the keybinding list scrolls like the font list
+            if let Some(row) = app.m.optpick { let n = opt_list(&app.m, row, app.theme.name).1.len(); let max = n.saturating_sub(fontpick_rows(settings_panel_h(&app.m, lh))); app.m.opt_top = ((app.m.opt_top as f32 - d * 3.0).round().max(0.0) as usize).min(max); app.m.dirty = true; return LRESULT(0); } // prod138: a long model list scrolls like the font list
             if let Some((mono, top)) = app.m.fontpick { let max = (app.m.fonts.len() + 1).saturating_sub(fontpick_rows(settings_panel_h(&app.m, lh))); app.m.fontpick = Some((mono, ((top as f32 - d * 3.0).round().max(0.0) as usize).min(max))); app.m.dirty = true; return LRESULT(0); }
             if app.m.board && pty > BAR_H { // prod59: over the lanes the wheel moves the board sideways; over the drawer it falls through to the chat below
                 if !(app.m.board_drawer && ptx >= lw - board_drawer_w(lw)) { let vw = board_view_w(&app.m, lw); board_wheel(&mut app.m, d, vw); return LRESULT(0); } }
@@ -3737,6 +4022,10 @@ unsafe fn png_mode(args: &[String]) {
     if let Some(r) = req(json!({"cmd":"archive","q":"","limit":0})) { apply(&mut m, &json!({"ev":"archive","ok":true,"gen":0,"items":r["items"]})); } // prod39: every record, so the pane driver shows the same complete list the window would (offscreen drivers)
     m.arch_open = args.iter().any(|a| a == "--arch-side"); // prod39 offscreen driver: expand the pane's archive exactly like pressing the header's box
     if let Some(n) = get("--optpick").and_then(|s| s.parse::<usize>().ok()) { m.optpick = Some(n); } // prod68: a settings option list open (evidence + hit test)
+    // prod139 offscreen drivers: --tpl N = the template editor with list row N selected, --set-top N = settings scrolled to row N, --pair = the pairing panel with a fresh one-time address from the host
+    if let Some(n) = get("--tpl").and_then(|s| s.parse::<usize>().ok()) { m.tpl = Some(TplUi { sel: n, top: 0, arm: false }); }
+    if let Some(n) = get("--set-top").and_then(|s| s.parse::<usize>().ok()) { m.set_top = n; }
+    if args.iter().any(|a| a == "--pair") { let mut p = PairUi::default(); if let Some(r) = req(json!({"cmd":"remote_pair"})) { if r["ok"] == true { p.url = jstr_or(&r["url"]); p.at = now_ms(); } } m.pairp = Some(p); }
     // prod71: whole-UI zoom offscreen drivers. --ui-zoom N renders the frame at that step (the same matrix the window uses,
     // set on the render target only - the model stays logical); --zoom-wheel N runs the REAL wheel step (Ctrl+wheel code path)
     // and prints where it landed; --dump-zoom reports the step and its multiplier so scripts can assert on it.
@@ -3965,6 +4254,7 @@ unsafe fn png_mode(args: &[String]) {
                 spawn_bg_worker();
                 println!("click ({x:.0},{y:.0}) -> {label}");
                 do_act(&mut app, HWND(std::ptr::null_mut()), a);
+                if let Some(t) = get("--set-type") { if let Some(st) = app.m.set.as_mut() { st.buf.clear(); } for ch in t.chars().chain(Some('\r')) { unsafe { settings_char(&mut app, HWND(std::ptr::null_mut()), ch); } } } // prod139: type into the field the click opened, through the window's own settings_char (Enter saves)
                 if args.iter().any(|a| a == "--dump-state") { dump_state(&app.m, "click"); } // prod96: what the click's action left behind
                 if args.iter().any(|a| a == "--dump-p20") { let s = app.m.cur.and_then(|c| app.m.sessions.get(&c)); println!("after click: set={} edit={:?} menu={} model={} effort={} optpick={:?}", app.m.set.is_some(), app.m.set.as_ref().and_then(|s| s.edit), app.m.menu.is_some(), s.map(|s| s.model.as_str()).unwrap_or("-"), s.map(|s| s.effort.as_str()).unwrap_or("-"), app.m.optpick); }
                 if args.iter().any(|a| a == "--dump-clip") { println!("after click: clip={}", unsafe { clipboard_text(HWND(std::ptr::null_mut())) }.unwrap_or_default().replace('\n', "\\n")); } // prod116: what a code-block copy put there
@@ -4536,6 +4826,40 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
         assert_eq!(zoom_step(100, 2), 125); assert_eq!(zoom_step(150, -6), 80); // a multi-notch call walks that many steps; off the end it clamps
         assert_eq!(zoom_step(107, 1), 110); // a stored odd value still lands on a step
     }
+    #[test] fn workers_rows_follow_the_definition() { // prod138
+        let mut m = Model::new(); m.cfg = json!({});
+        assert_eq!(new_model_idx(&m.cfg), vec![0, 1], "undefined = Claude only: no OpenCode / Codex / Antigravity to pick");
+        m.cfg = json!({"workers": {"enabled": ["claude", "opencode", "antigravity"]}});
+        assert_eq!(new_model_idx(&m.cfg), vec![0, 1, 2, 4]); assert!(settings_rows(&m).ends_with(&[12, 13, 15, 16, 26, 27]), "a model row only for each defined CLI");
+        let (_, opts, cur) = opt_list(&m, 13, "ink"); assert_eq!((opts.len(), opts[0].1.as_str(), cur.as_str()), (1, "", ""), "default = the CLI's own model; nothing detected = only that");
+        m.cfg["_detect"] = json!({"done": true, "agents": {"opencode": {"found": true, "models": ["opencode/a", "opencode/b"]}, "codex": {"found": false, "models": []}}});
+        m.cfg["workers"]["models"] = json!({"opencode": "old/gone"});
+        let (_, opts, cur) = opt_list(&m, 13, "ink"); assert_eq!(opts.iter().map(|o| o.1.as_str()).collect::<Vec<_>>(), ["", "old/gone", "opencode/a", "opencode/b"]); assert_eq!(cur, "old/gone", "a pinned model that is no longer listed stays visible");
+        let (_, w, _) = opt_list(&m, 12, "ink"); assert!(w[1].0.contains("見つかりました") && w[2].0.contains("見つかりません") && w[3].0.contains("見つかりません"), "{w:?}"); // detection is only a lamp
+        assert_eq!(new_model_idx(&m.cfg).len(), 4, "a lamp never changes what is defined");
+        assert!(workers_value(&m.cfg).contains("Claude") && workers_value(&m.cfg).contains("Antigravity ⚠"));
+    }
+    #[test] fn every_setting_is_reachable_and_the_keys_row_is_a_row() { // prod139
+        let mut m = Model::new(); m.cfg = json!({"workers": {"enabled": ["claude", "opencode", "codex", "antigravity"]}, "summary_source": "local"});
+        let mut ids = settings_rows(&m); ids.sort(); assert_eq!(ids, (0..29).filter(|i| *i != 25).collect::<Vec<usize>>(), "every id once (the Claude command row 25 is the Claude-source twin of the local URL + model rows 3 / 24)");
+        m.cfg["summary_source"] = json!("claude"); assert!(settings_rows(&m).contains(&25) && !settings_rows(&m).contains(&24) && !settings_rows(&m).contains(&3));
+        assert!(settings_rows(&m).iter().position(|r| *r == 17).unwrap() < 8, "the keybinding row is among the first rows, not behind a scroll");
+        m.cfg = json!({"templates": [{"name": "a"}, {"name": "b"}], "default_template": "b", "default_model": "opus", "remote": {"enabled": true}});
+        let (_, o, cur) = opt_list(&m, 18, "ink"); assert_eq!((o.len(), cur.as_str()), (3, "b")); let (_, o, cur) = opt_list(&m, 19, "ink"); assert_eq!((o.len(), cur.as_str()), (4, "opus"));
+        assert_eq!(opt_list(&m, 20, "ink").1.len(), 6); assert_eq!(opt_list(&m, 22, "ink").2, "true");
+    }
+    #[test] fn the_settings_rows_scroll_instead_of_crushing() { // prod139
+        let mut m = Model::new(); m.cfg = json!({"workers": {"enabled": ["claude", "opencode", "codex", "antigravity"]}, "summary_source": "local"}); let n = settings_rows(&m).len();
+        assert_eq!(settings_vis(&m, 1500.0), n, "a tall window shows every row at the normal pitch");
+        let v = settings_vis(&m, 780.0); assert!(v < n && v >= 5, "{v}"); assert_eq!(settings_rh(780.0, v), 46.0, "the pitch is not tightened - the rest scrolls");
+        assert_eq!(settings_vis(&m, 300.0), 5, "never fewer than 5");
+    }
+    #[test] fn template_list_and_value_texts() { // prod139
+        let c = json!({"templates": [{"name": "標準"}], "_builtins": [{"name": "司令塔", "orchestrate": true}], "remote": {"enabled": true}, "_remote": {"running": false, "error": "Tailscale の IP が見つかりません"}});
+        let l = tpl_list(&c); assert_eq!((l.len(), l[0].1, l[1].1), (2, true, false)); assert_eq!(tpl_default_name(&c), "標準");
+        assert!(remote_value(&c).contains("起動できません")); assert_eq!(remote_value(&json!({})), "オフ（スマホからは接続できません）");
+        assert!(keys_value(&json!({})).contains("すべて既定"));
+    }
     #[test] fn cfg_zoom_is_a_listed_step_or_100() {
         assert_eq!(zoom_from_cfg(&json!({})), 100); assert_eq!(zoom_from_cfg(&json!({"ui_zoom": 125})), 125);
         assert_eq!(zoom_from_cfg(&json!({"ui_zoom": 107})), 100); assert_eq!(zoom_from_cfg(&json!({"ui_zoom": "x"})), 100);
@@ -4543,7 +4867,7 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
     }
     #[test] fn the_zoom_row_shows_the_steps_and_never_removes_an_item() {
         let mut m = Model::new(); m.cfg = json!({"summary_source": "cloud"});
-        assert_eq!(settings_rows(&m), vec![0, 1, 2, 9, 5, 4, 6, 7, 8, 10, 11]);
+        assert_eq!(settings_rows(&m), vec![0, 2, 9, 6, 7, 8, 17, 4, 1, 18, 21, 19, 20, 5, 25, 10, 22, 28, 11, 23, 12, 16, 26, 27]); // prod139: grouped; the Claude command row while the source is Claude; 子ワーカー without a model row until a CLI is defined
         m.cfg["summary_source"] = json!("local"); assert!(settings_rows(&m).contains(&3), "the URL row stays with the local source");
         let (label, opts, cur) = opt_list(&m, 9, "ink"); assert!(label.contains("ズーム"));
         assert_eq!(opts.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), ["80", "90", "100", "110", "125", "150"]);
@@ -4995,5 +5319,42 @@ mod prod105_tests { // selecting chat text: the pure part (which text lies betwe
         m.sel = Some(Sel { sid: 1, a: Pos(0, 0), f: Pos(0, 5), down: false });
         chat_char(&mut m, '\u{3}'); assert!(m.sel.is_some(), "the WM_CHAR of Ctrl+C itself keeps it");
         chat_char(&mut m, 'a'); assert!(m.sel.is_none());
+    }
+}
+
+#[cfg(test)]
+mod prod137_tests { // the sidebar header icons sit on five disjoint cells; the Board cell is reachable by its own centre in normal and Board views
+    use super::*;
+    fn overlap(a: D2D_RECT_F, b: D2D_RECT_F) -> bool { a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom }
+    fn dot_hit(r: D2D_RECT_F) -> D2D_RECT_F { let cx = (r.left + r.right) / 2.0; rect(cx - 17.0, r.top, cx + 17.0, r.bottom) }
+    #[test] fn top_header_cells_are_disjoint_in_every_theme() {
+        let cells: Vec<D2D_RECT_F> = (0..5).map(top_btn).collect();
+        for i in 0..cells.len() { for j in i + 1..cells.len() {
+            assert!(!overlap(cells[i], cells[j]), "top cells {i} and {j} overlap (non-dot hit rects)");
+            assert!(!overlap(dot_hit(cells[i]), dot_hit(cells[j])), "top cells {i} and {j} overlap (dot hit rects)");
+        } }
+        assert_eq!((board_btn().left, board_btn().right), (cells[2].left, cells[2].right));
+        assert!(cells.iter().all(|r| r.left >= 18.0 && r.right <= SIDEBAR_W - 16.0), "cells stay inside the sidebar margin");
+    }
+    #[test] fn board_centre_resolves_to_board_toggle_not_another_top_icon() {
+        // same five actions the header places; the dot look narrows an icon cell's hit to 34px around its centre
+        let acts = [Act::New, Act::NewOrch, Act::BoardToggle, Act::AgentMenu, Act::JumpUnread];
+        for dot in [false, true] {
+            let hits: Vec<Hit> = (0..5).map(|i| { let r = top_btn(i); Hit { r: if dot { dot_hit(r) } else { r }, a: acts[i].clone() } }).collect();
+            for (i, hh) in hits.iter().enumerate() {
+                let (cx, cy) = ((hh.r.left + hh.r.right) / 2.0, (hh.r.top + hh.r.bottom) / 2.0);
+                assert_eq!(act_label(&hit_at(&hits, cx, cy).expect("centre of an icon must hit")), act_label(&acts[i]), "centre of slot {i}");
+            }
+            let (bx, by) = ((board_btn().left + board_btn().right) / 2.0, (board_btn().top + board_btn().bottom) / 2.0);
+            assert_eq!(act_label(&hit_at(&hits, bx, by).unwrap()), "board_toggle");
+        }
+    }
+    #[test] fn board_view_uses_the_same_board_cell_as_the_list_view() {
+        let s = include_str!("ui.rs");
+        let b = s.find("unsafe fn draw_board").unwrap(); let e = s[b..].find("unsafe fn board_card").unwrap(); let board = &s[b..b + e];
+        let i = s.find("unsafe fn draw_inner").unwrap(); let ie = s[i..].find("/// libghostty-vt render state").unwrap(); let inner = &s[i..i + ie];
+        assert!(board.contains("board_btn()") && inner.contains("board_btn()"), "both views must draw the Board toggle through board_btn()");
+        assert_eq!(inner.matches("board_btn()").count(), 1, "the normal view draws Board in every theme (not only the dot look)");
+        assert!(inner.matches("top_btn(3)").count() >= 1 && board.matches("top_btn(3)").count() >= 1, "both views place the picker door on the same slot");
     }
 }

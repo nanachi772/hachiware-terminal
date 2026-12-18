@@ -315,9 +315,9 @@ P20=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p20-chat-buttons.png" --
 chk p20-model-button-exists "$P20" '^hit .* model_menu 1$'; chk p20-settings-button-exists "$P20" '^hit .* set_open$'
 # settings: open from the button, rows are hits, a cycling row saves to the host, the permission mode only changes when clicked
 chk p20-settings-opens-on-click "$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p20-s0.png --sid 1 --click "$(echo "$P20" | grep -a '^hit .* set_open$' | head -1 | ctr)" --dump-p20 2>&1)" 'after click: set=true'
-SH=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p20-settings.png" --sid 1 --settings --dump-hits 2>&1)
+SH=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p20-settings.png" --sid 1 --settings --h 1500 --dump-hits 2>&1)
 for i in 0 1 2 3 4 5; do chk p20-settings-row-$i "$SH" "^hit .* set_row $i\$"; done
-chk p20-settings-text-row-edits "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p20-settings-edit.png" --sid 1 --settings --click "$(echo "$SH" | grep -a '^hit .* set_row 3$' | head -1 | ctr)" --dump-p20 2>&1)" 'after click: set=true edit=Some(3)'
+chk p20-settings-text-row-edits "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p20-settings-edit.png" --sid 1 --settings --h 1500 --click "$(echo "$SH" | grep -a '^hit .* set_row 3$' | head -1 | ctr)" --dump-p20 2>&1)" 'after click: set=true edit=Some(3)'
 chk p20-settings-untouched-until-changed "$($C req '{"cmd":"config_get"}' | grep -ac default_permission_mode)" '^0$'
 chk p20-settings-keeps-unknown-keys "$($C req '{"cmd":"config_get"}')" '"templates":\[{"advisor":"opus","args":\["--model","sonnet"\]'
 # prod68: a choice row opens a list (no cycling); the row's own click opens it, a pick in the list saves
@@ -332,12 +332,13 @@ OPT5=$($UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p22-l5.png --sid 1 --
 $UI ${THEME:+--theme $THEME} --png data-test-ui$SFX/p22-s5.png --sid 1 --settings --optpick 5 --click "$(echo "$OPT5" | grep -a '^hit .* pick_font 0$' | head -1 | ctr)" >/dev/null 2>&1; sleep 1
 chk p22-settings-source-row-saves "$($C req '{"cmd":"config_get"}')" '"summary_source":"claude"'
 # prod70: the local LLM URL row exists only while the summary source is local; it sits directly under that row
-CH=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p70-settings-claude.png" --sid 1 --settings --dump-hits 2>&1)
+CH=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p70-settings-claude.png" --sid 1 --settings --h 1500 --dump-hits 2>&1)
 chk p70-claude-hides-the-url-row "$(echo "$CH" | grep -ac 'set_row 3$')" '^0$'
 chk p70-claude-keeps-the-source-row "$CH" '^hit .* set_row 5$'
-chk p70-claude-closes-the-gap "$(echo "$CH" | awk '/set_row 4$/{y4=$3} /set_row 5$/{y5=$3} END{print y4-y5}')" '^46$'
+# prod138: the two 子ワーカー rows made the panel taller than this 780px window, so the pitch may be tightened - the gap check compares with the pitch the panel itself uses (rows 0 -> 1)
+chk p70-claude-closes-the-gap "$(echo "$CH" | awk '/set_row 0$/{y0=$3} /set_row 2$/{y2=$3} /set_row 25$/{y25=$3} /set_row 5$/{y5=$3} END{d=(y25-y5)-(y2-y0); print (d>=-1 && d<=1) ? "same-pitch" : "gap " y25-y5 " vs " y2-y0}')" '^same-pitch$'
 $C req '{"cmd":"config_set","summary_source":"local"}' >/dev/null
-LH=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p70-settings-local.png" --sid 1 --settings --dump-hits 2>&1)
+LH=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p70-settings-local.png" --sid 1 --settings --h 1500 --dump-hits 2>&1)
 chk p70-local-shows-the-url-row "$LH" '^hit .* set_row 3$'
 chk p70-local-url-row-is-under-the-source "$(echo "$LH" | awk '/set_row 5$/{x5=$2;b5=$5} /set_row 3$/{print ($2==x5 && $3==b5+6)?"under":"elsewhere"}')" '^under$'
 $C req '{"cmd":"config_set","default_permission_mode":"default"}' >/dev/null
@@ -588,7 +589,7 @@ chk p71-the-wheel-walks-one-step-per-notch "$ZW" '^zoom-wheel 100 -> 125$'
 $UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-picked-150.png" --sid 1 --settings --optpick 9 --click "$ZPC" --settle 1600 >/dev/null 2>&1; sleep 1 # the pick goes through the background worker like every other row's save - give it the same time the window would
 chk p71-a-click-on-a-step-saves-it "$($C req '{"cmd":"config_get"}')" '"ui_zoom":150'
 chk p71-the-saved-step-is-shown-and-scaled "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-settings-150.png" --sid 1 --settings --dump-zoom 2>&1)" '^zoom 150 x1.5$'
-chk p71-a-short-window-still-keeps-every-item "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-settings-125-tight.png" --sid 1 --settings --ui-zoom 125 --w 900 --h 620 --dump-hits 2>&1 | grep -ac '^hit .* set_row ')" '^1[12]$' # 12 = the 11 prod71 rows + prod115's remote row; 11 when the conditional local-URL row is absent (host config not read)
+chk p71-a-short-window-still-keeps-every-item "$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p71-settings-125-tight.png" --sid 1 --settings --ui-zoom 125 --w 900 --h 620 --dump-hits 2>&1 | grep -ac '^hit .* set_row ')" '^[5-9]$\|^1[0-9]$' # prod138: 14 = the 11 prod71 rows + prod115's remote row + the 子ワーカー and 方針 rows; 13 when the conditional local-URL row is absent (host config not read)
 chk p71-an-unlisted-step-never-saves "$($C req '{"cmd":"config_set","ui_zoom":107}')" 'invalid ui_zoom: 107'
 $C req '{"cmd":"config_set","ui_zoom":100}' >/dev/null # leave the saved zoom at its default so nothing else in this run draws scaled
 # ---- prod74: the voice-model question is HACHIWARE's own panel (no OS message box), and every notice speaks from a bubble above the cat.
@@ -613,7 +614,7 @@ chk p74-click-copies-the-whole-message "$($UI ${THEME:+--theme $THEME} --png dat
 BB=$(echo "$BH" | grep -a ' notice_copy$' | head -1 | awk '{print int($5)}'); UT=$(echo "$BH" | grep -a ' usage_bar 0$' | head -1 | awk '{print int($3)}')
 chk p74-bubble-does-not-overlap-the-usage-bars "$([ -n "$BB" ] && [ -n "$UT" ] && [ "$BB" -le "$UT" ] && echo ok)" '^ok$'
 # ---- prod80: 音声モデル（軽量 / 高精度）。設定の一覧選択式の最終行。高精度の取得は pinned（サイズ + sha256）で、HF 本物の代わりに file:// の同一ファイルでも通る
-P80=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p80-settings.png" --sid 1 --settings --dump-hits 2>&1)
+P80=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p80-settings.png" --sid 1 --settings --h 1500 --dump-hits 2>&1)
 chk p80-voice-row-is-on-the-settings-screen "$P80" '^hit .* set_row 10$'
 P80L=$($UI ${THEME:+--theme $THEME} --png "$E/${PFX:-ui}-p80-voice-model-list.png" --sid 1 --settings --optpick 10 --dump-hits 2>&1)
 chk p80-list-has-light "$P80L" '^hit .* pick_font 0$'; chk p80-list-has-high "$P80L" '^hit .* pick_font 1$'

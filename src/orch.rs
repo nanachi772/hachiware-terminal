@@ -3,7 +3,7 @@
 //! text: a fenced block tagged `hachiware-delegate` holding a JSON array of tasks at the end of its answer. The host (src/bin/host.rs) parses
 //! it, starts one worker session per task (cwd and permission mode are the orchestrator's own - the model never picks them), collects every
 //! result and sends ONE synthesized message back to Claude. Pure parsing / formatting lives here so it can be unit tested.
-//! To add a delegation target: add the agent to `Agent` (src/agents.rs); `Agent::from_name` makes it valid here with no change.
+//! To add a delegation target: add the agent to `Agent` (src/agents.rs) and `workers::ALL`; the user then defines it in the settings screen (子ワーカー).
 use crate::agents::Agent;
 use serde_json::Value;
 
@@ -20,20 +20,35 @@ pub struct Task { pub agent: Agent, pub title: String, pub prompt: String }
 #[derive(Debug, PartialEq)]
 pub enum Parsed { None, Tasks(Vec<Task>), Bad(String) }
 
-/// The orchestrator's standing instructions (--append-system-prompt). Never shown in the UI.
-pub fn system_prompt() -> String { format!("\
-あなたは HACHIWARE の司令塔です。利用者の指示を受け、必要なら作業を分けて他の AI（ワーカー）に任せ、結果を集めて利用者に答えます。\n\
-任せるときは、回答の最後に次の形式のブロックを1つだけ書いてください（書いたターンはそこで終わります。ワーカーの結果は次のメッセージで届きます）。\n\
-```{TAG}\n[{{\"agent\":\"opencode\",\"title\":\"短い題名\",\"prompt\":\"ワーカーへの指示。これだけで完結するように、対象・やること・守ること・終わりの条件を書く\"}}]\n```\n\
-- agent は任せ先の種類です。省略すると opencode（無料で軽い）になります。選べるのは次のとおりです。
-  - opencode: 仕様が明確で局所的、テストで確かめられる実装・修正・テスト作成・雛形・調べもの。まずはこれを選びます（利用者の Claude の使用枠を食わないため）。
-  - claude: ロジックが要る複雑な実装、原因調査・トラブルシューティング、opencode が失敗または質の悪い結果を返した作業のやり直し。使用枠を食うので、opencode で足りる作業には使わないでください。
-  - codex / antigravity: 第二意見・別の目でのレビュー。使えない（未ログインなど）と失敗が返るので、その場合は claude か自分で引き取ります。
-- 1ブロックに最大{MAX_TASKS}件、互いに独立した作業だけを並行で渡します。作業ごとに最も軽い任せ先を選んでください。
-- 任せるのは、実装・修正・調べもの・テスト作成など手順が決まった作業です。設計の判断・原因の見極め・最終確認はあなた自身が行います。\n\
-- ワーカーは利用者の許可なしには編集やシェル実行ができない場合があります。失敗が返ってきたら、理由を読んで自分で引き取るか、利用者に報告してください。黙って省かないでください。\n\
-- 小さな作業は任せずに自分でやってかまいません。任せないときはブロックを書かないでください。\n\
-- ワーカーの結果が届いたら、内容を確かめて、利用者向けに短くまとめて答えます（ブロックは書かない）。") }
+/// One line of guidance per defined worker. Only defined workers are ever named: with Claude alone, no other CLI's name reaches the model.
+fn guide(a: Agent) -> &'static str { match a {
+    Agent::Claude => "claude: 実装・修正・調べもの・レビューなど、どんな作業にも使えます。",
+    Agent::OpenCode => "opencode: 仕様が明確で局所的な実装・修正・テスト作成・雛形・調べもの。",
+    Agent::Codex => "codex: 実装・修正・レビュー。第二意見にも使えます。",
+    Agent::Antigravity => "antigravity: 実装・調べもの・別の目でのレビュー。" } }
+/// The orchestrator's standing instructions (--append-system-prompt). Never shown in the UI. Built from what the user defined (`workers`
+/// = the defined workers, `policy` = the user's own routing text from the settings screen; empty = neutral routing). Rebuilt at every start.
+pub fn system_prompt(workers: &[Agent], policy: &str) -> String {
+    let workers: Vec<Agent> = if workers.is_empty() { vec![Agent::Claude] } else { workers.to_vec() };
+    let first = workers[0].name();
+    let list = workers.iter().map(|a| format!("  - {}", guide(*a))).collect::<Vec<_>>().join("
+");
+    let only = if workers.len() == 1 { format!("この PC で使える任せ先は {first} だけです。agent は省略するか {first} にしてください。") } else { format!("agent は任せ先の種類です。省略すると {first} になります。この PC で使えるのは次のとおりで、これ以外は指定できません。") };
+    let pol = if policy.trim().is_empty() { String::new() } else { format!("
+- 利用者の振り分け方針（従ってください）: {}", policy.trim()) };
+    format!("あなたは HACHIWARE の司令塔です。利用者の指示を受け、必要なら作業を分けて他の AI（ワーカー）に任せ、結果を集めて利用者に答えます。
+任せるときは、回答の最後に次の形式のブロックを1つだけ書いてください（書いたターンはそこで終わります。ワーカーの結果は次のメッセージで届きます）。
+```{TAG}
+[{{\"agent\":\"{first}\",\"title\":\"短い題名\",\"prompt\":\"ワーカーへの指示。これだけで完結するように、対象・やること・守ること・終わりの条件を書く\"}}]
+```
+- {only}
+{list}{pol}
+- 1ブロックに最大{MAX_TASKS}件、互いに独立した作業だけを並行で渡します。
+- 任せるのは、実装・修正・調べもの・テスト作成など手順が決まった作業です。設計の判断・原因の見極め・最終確認はあなた自身が行います。
+- ワーカーは利用者の許可なしには編集やシェル実行ができない場合があります。失敗が返ってきたら、理由を読んで自分で引き取るか、利用者に報告してください。黙って省かないでください。
+- 小さな作業は任せずに自分でやってかまいません。任せないときはブロックを書かないでください。
+- ワーカーの結果が届いたら、内容を確かめて、利用者向けに短くまとめて答えます（ブロックは書かない）。")
+}
 
 fn strip_block(text: &str) -> Option<(usize, usize, String)> { // (start, end, inner) of the first tagged block; an unterminated one runs to the end
     let open = format!("```{TAG}");
@@ -51,7 +66,7 @@ pub fn strip(text: &str) -> String {
 }
 
 /// Find the delegation block in a finished answer. A malformed block is reported (Bad), never dropped: the text goes back to Claude.
-pub fn parse(text: &str) -> Parsed {
+pub fn parse(text: &str, workers: &[Agent]) -> Parsed {
     let Some((_, _, inner)) = strip_block(text) else { return Parsed::None };
     let v: Value = match serde_json::from_str(inner.trim()) { Ok(v) => v, Err(e) => return Parsed::Bad(format!("ブロックの JSON を読めません: {e}")) };
     let arr = v.as_array().or_else(|| v["tasks"].as_array());
@@ -61,9 +76,10 @@ pub fn parse(text: &str) -> Parsed {
     let mut out = vec![];
     for (i, t) in arr.iter().enumerate() {
         let an = t["agent"].as_str().unwrap_or("").trim();
-        // shortcut: an omitted agent means opencode (the free, light worker); smarter routing (by task kind) when the model's own choice proves poor
-        let agent = if an.is_empty() || an == "auto" { Some(Agent::OpenCode) } else { Agent::from_name(an) };
-        let Some(agent) = agent else { return Parsed::Bad(format!("{}件目: agent は opencode / claude / codex / antigravity のどれかです（\"{an}\"）", i + 1)) };
+        // an omitted agent is the first defined worker (Claude unless the user turned it off); a worker that is not defined is refused here, before anything starts
+        let agent = if an.is_empty() || an == "auto" { Some(workers.first().copied().unwrap_or(Agent::Claude)) } else { Agent::from_name(an) };
+        let names = workers.iter().map(|a| a.name()).collect::<Vec<_>>().join(" / ");
+        let Some(agent) = agent.filter(|a| workers.contains(a)) else { return Parsed::Bad(format!("{}件目: agent \"{an}\" はこの PC で定義されていません。使えるのは {names} です", i + 1)) };
         let prompt = t["prompt"].as_str().unwrap_or("").trim().to_string();
         if prompt.is_empty() { return Parsed::Bad(format!("{}件目: prompt が空です", i + 1)); }
         if prompt.chars().count() > MAX_PROMPT { return Parsed::Bad(format!("{}件目: prompt が長すぎます（{MAX_PROMPT}字まで）", i + 1)); }
@@ -95,23 +111,43 @@ pub fn bad_message(why: &str) -> String { format!("[委譲できませんでし�
 mod tests {
     use super::*;
     fn wrap(j: &str) -> String { format!("やります。\n```{TAG}\n{j}\n```\n") }
+    const ALL4: [Agent; 4] = [Agent::Claude, Agent::OpenCode, Agent::Codex, Agent::Antigravity];
     #[test]
     fn parses_tasks_and_strips_the_block() {
         let t = wrap(r#"[{"agent":"opencode","title":"A","prompt":"do a"},{"prompt":"do b"},{"agent":"claude","prompt":"c"},{"agent":"codex","prompt":"d"}]"#);
-        let Parsed::Tasks(v) = parse(&t) else { panic!() };
+        let Parsed::Tasks(v) = parse(&t, &ALL4) else { panic!() };
         assert_eq!((v.len(), v[0].title.as_str(), v[1].title.as_str()), (4, "A", "タスク2"));
-        assert_eq!(v.iter().map(|x| x.agent).collect::<Vec<_>>(), [Agent::OpenCode, Agent::OpenCode, Agent::Claude, Agent::Codex]); // omitted = opencode, never claude (Pro quota)
+        assert_eq!(v.iter().map(|x| x.agent).collect::<Vec<_>>(), [Agent::OpenCode, Agent::Claude, Agent::Claude, Agent::Codex]); // omitted = the first DEFINED worker (claude here), never a hard-wired opencode
         assert_eq!(strip(&t), "やります。");
-        assert_eq!(strip("```hachiware-delegate\n[{\"agent\":"), ""); // still streaming: the half block is hidden too
-        assert_eq!(parse("ただの答え"), Parsed::None);
+        assert_eq!(strip("```hachiware-delegate
+[{\"agent\":"), ""); // still streaming: the half block is hidden too
+        assert_eq!(parse("ただの答え", &ALL4), Parsed::None);
+    }
+    #[test]
+    fn an_undefined_worker_is_refused_with_the_reason() {
+        let t = wrap(r#"[{"agent":"opencode","prompt":"x"}]"#);
+        let Parsed::Bad(m) = parse(&t, &[Agent::Claude]) else { panic!("an undefined worker must not start") };
+        assert!(m.contains("定義されていません") && m.contains("claude"), "{m}");
+        assert!(matches!(parse(&wrap(r#"[{"prompt":"x"}]"#), &[Agent::Claude]), Parsed::Tasks(v) if v[0].agent == Agent::Claude), "omitted = claude when only claude is defined");
+        assert!(matches!(parse(&wrap(r#"[{"prompt":"x"}]"#), &[Agent::OpenCode, Agent::Codex]), Parsed::Tasks(v) if v[0].agent == Agent::OpenCode));
+        assert!(matches!(parse(&t, &[Agent::Claude, Agent::OpenCode]), Parsed::Tasks(_)));
+    }
+    #[test]
+    fn the_prompt_names_only_defined_workers_and_carries_the_policy() {
+        let p = system_prompt(&[Agent::Claude], "");
+        for n in ["opencode", "OpenCode", "codex", "antigravity", "無料", "deepseek", "DeepSeek"] { assert!(!p.contains(n), "Claude only must not mention {n}"); }
+        assert!(p.contains(TAG) && p.contains("claude") && !p.contains("利用者の振り分け方針"));
+        let p = system_prompt(&[Agent::Claude, Agent::OpenCode], "軽い作業は opencode を先に使う");
+        assert!(p.contains("opencode:") && !p.contains("codex") && !p.contains("antigravity") && p.contains("利用者の振り分け方針（従ってください）: 軽い作業は opencode を先に使う"));
+        assert!(!p.contains("無料") && !p.contains("使用枠"), "no routing preference of the author is baked in");
     }
     #[test]
     fn bad_blocks_are_reported_not_dropped() {
-        for j in ["not json", "[]", r#"[{"agent":"gpt","prompt":"x"}]"#, r#"[{"agent":"opencode","prompt":" "}]"#, r#"{"a":1}"#] { assert!(matches!(parse(&wrap(j)), Parsed::Bad(_)), "{j}"); }
+        for j in ["not json", "[]", r#"[{"agent":"gpt","prompt":"x"}]"#, r#"[{"agent":"opencode","prompt":" "}]"#, r#"{"a":1}"#] { assert!(matches!(parse(&wrap(j), &ALL4), Parsed::Bad(_)), "{j}"); }
         let five = format!("[{}]", vec![r#"{"agent":"opencode","prompt":"x"}"#; MAX_TASKS + 1].join(","));
-        assert!(matches!(parse(&wrap(&five)), Parsed::Bad(m) if m.contains("最大")));
+        assert!(matches!(parse(&wrap(&five), &ALL4), Parsed::Bad(m) if m.contains("最大")));
         let long = format!(r#"[{{"agent":"opencode","prompt":"{}"}}]"#, "あ".repeat(MAX_PROMPT + 1));
-        assert!(matches!(parse(&wrap(&long)), Parsed::Bad(m) if m.contains("長すぎ")));
+        assert!(matches!(parse(&wrap(&long), &ALL4), Parsed::Bad(m) if m.contains("長すぎ")));
     }
     #[test]
     fn the_fourth_round_is_refused() {
@@ -123,6 +159,6 @@ mod tests {
         let m = results_message(&[(t("A"), Ok("answer-a".into())), (t("B"), Err("時間切れ".into()))]);
         assert!(m.contains("1. A（opencode・成功）\nanswer-a") && m.contains("2. B（opencode・失敗）\n理由: 時間切れ"));
         assert!(results_message(&[(t("C"), Ok("あ".repeat(MAX_RESULT + 50)))]).contains("字で切りました"));
-        assert!(system_prompt().contains(TAG) && bad_message("x").contains("理由: x"));
+        assert!(system_prompt(&[Agent::Claude], "").contains(TAG) && bad_message("x").contains("理由: x"));
     }
 }

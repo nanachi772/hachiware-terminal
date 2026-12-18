@@ -439,6 +439,11 @@ impl Manager {
     }
 }
 
+/// prod139: the QR as (side, dark modules row by row) - the settings screen draws them as filled squares, which scan better than a text font does.
+pub fn qr_modules(data: &str) -> Result<(usize, Vec<bool>), String> {
+    use qrcode::{Color, QrCode};
+    let c = QrCode::new(data.as_bytes()).map_err(|e| e.to_string())?; Ok((c.width(), c.to_colors().into_iter().map(|x| x == Color::Dark).collect()))
+}
 /// QR as lines of half-block characters (2 rows per line), with a 2-module quiet zone.
 pub fn qr_lines(data: &str) -> Result<Vec<String>, String> {
     use qrcode::{Color, QrCode};

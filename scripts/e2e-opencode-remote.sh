@@ -17,7 +17,7 @@ turns(){ $C req '{"cmd":"list"}' | grep -ao "\"id\":$1,[^}]*\"turns\":[0-9]*" | 
 pend(){ $C req '{"cmd":"list"}' | grep -ao "\"id\":$1,[^}]*\"pending\":[0-9]*" | grep -ao '"pending":[0-9]*' | cut -d: -f2; }
 wait_turns(){ for i in $(seq 1 $3); do [ "$(turns $1)" -ge "$2" ] 2>/dev/null && return 0; sleep 1; done; return 1; }
 cfg(){ cat > "$HACHIWARE_HOME/config.json" <<JSON
-{"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":[]}$1]}
+{"workers":{"enabled":["claude","opencode","codex","antigravity"],"models":{"opencode":"opencode/deepseek-v4.1-flash-free"}},"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":[]}$1]}
 JSON
 }
 stop_stale "$C"

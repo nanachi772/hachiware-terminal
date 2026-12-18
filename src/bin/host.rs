@@ -93,6 +93,15 @@ fn default_config() -> Value {
         ]
     })
 }
+/// prod138: what the background detection last found ({"done":bool,"agents":{agent:{found,models}}}). Only feeds the settings screen's lamps and
+/// the model pick list - it never adds or removes a worker (the user's definition does). Refreshed on a thread; nothing waits for it.
+static DETECT: Mutex<Value> = Mutex::new(Value::Null);
+static DETECT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn detect_refresh() {
+    if DETECT_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    std::thread::spawn(|| { let a = hachiware::workers::detect_all(); *DETECT.lock().unwrap() = json!({"done": true, "agents": a}); DETECT_BUSY.store(false, std::sync::atomic::Ordering::SeqCst); });
+}
+fn detect_now() -> Value { let d = DETECT.lock().unwrap().clone(); if d.is_null() { json!({"done": false, "agents": {}}) } else { d } }
 fn load_cfg() -> Value {
     std::fs::read_to_string(cfg_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(default_config)
 }
@@ -250,12 +259,23 @@ fn template_for_agent(agent: Option<&str>) -> Option<String> {
     let cfg = load_cfg();
     Some(cfg["templates"].as_array().into_iter().flatten().find(|t| t["agent"] == a.name()).and_then(|t| t["name"].as_str().map(String::from)).unwrap_or_else(|| agent_builtin(a)["name"].as_str().unwrap().to_string()))
 }
-/// prod119: used when config.json has no OpenCode template. Free DeepSeek via OpenCode's own provider list; edit / add templates in config.json to use another provider/model.
-fn opencode_builtin() -> Value { json!({"name": "OpenCode", "agent": "opencode", "args": ["--model", hachiware::agents::OPENCODE_DEFAULT_MODEL]}) }
+/// prod119: used when config.json has no OpenCode template. prod138: no model is forced - OpenCode's own configured model decides, unless the settings
+/// screen (子ワーカー) pins one (`workers.models.opencode`, applied in spawn_session) or a config.json template carries its own `--model`.
+fn opencode_builtin() -> Value { json!({"name": "OpenCode", "agent": "opencode", "args": []}) }
 /// prod124: the built-in template of each CLI agent. Codex / Antigravity carry no model: the CLI's own default (and sign-in) decides; add a config.json template with "agent":"codex" / "antigravity" and "args":["--model", ...] to pin one.
 fn agent_builtin(a: Agent) -> Value { match a { Agent::OpenCode => opencode_builtin(), Agent::Codex => json!({"name": "Codex", "agent": "codex", "args": []}), _ => json!({"name": "Antigravity", "agent": "antigravity", "args": []}) } }
 /// prod120: the 司令塔 - a Claude Code session whose standing instructions teach it the delegation block (src/orch.rs). Not in the template list unless config.json has its own "orchestrate":true template.
-fn orchestrator_builtin() -> Value { json!({"name": "司令塔", "orchestrate": true, "args": ["--append-system-prompt", hachiware::orch::system_prompt()]}) }
+/// prod138: its instructions are generated from the user's defined workers at every start (spawn_session), so none are stored here.
+fn orchestrator_builtin() -> Value { json!({"name": "司令塔", "orchestrate": true, "args": []}) }
+/// prod139: the built-in templates that are not stored in config.json (the settings screen lists them read-only; 複製 makes an editable copy). Same rule as remote_choices.
+fn builtin_templates(c: &Value) -> Vec<Value> {
+    let defd = hachiware::workers::enabled(c); let ts: Vec<&Value> = c["templates"].as_array().into_iter().flatten().collect(); let mut v = vec![];
+    if defd.contains(&Agent::Claude) && !ts.iter().any(|t| t["orchestrate"] == true) { v.push(orchestrator_builtin()); }
+    for a in [Agent::OpenCode, Agent::Codex, Agent::Antigravity].into_iter().filter(|a| defd.contains(a)) { if !ts.iter().any(|t| t["agent"] == a.name()) { v.push(agent_builtin(a)); } }
+    v
+}
+/// prod138: the 司令塔's instructions for the workers this PC's user defined (settings 子ワーカー) and their own routing text.
+fn orch_prompt(cfg: &Value) -> String { hachiware::orch::system_prompt(&hachiware::workers::enabled(cfg), &hachiware::workers::policy(cfg)) }
 /// prod127: the three independent picks of a new session. agent = claude | opencode | codex | antigravity (model is the separate `model` pick, Claude only);
 /// orch = 司令塔 (Claude only); careful = 慎重 (effort medium, Claude only). None = leave what the template says.
 #[derive(Clone, Debug, Default)]
@@ -291,7 +311,7 @@ fn apply_picks(cfg: &Value, t: Value, p: &Picks) -> Result<Value, String> {
     }
     let mut args: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
     match p.orch {
-        Some(true) => { strip_flag(&mut args, "--append-system-prompt"); args.push("--append-system-prompt".into()); args.push(hachiware::orch::system_prompt().into()); t["orchestrate"] = true.into(); }
+        Some(true) => { strip_flag(&mut args, "--append-system-prompt"); args.push("--append-system-prompt".into()); args.push(orch_prompt(cfg)); t["orchestrate"] = true.into(); }
         Some(false) => { if t["orchestrate"] == true { strip_flag(&mut args, "--append-system-prompt"); } if let Some(o) = t.as_object_mut() { o.remove("orchestrate"); } }
         None => {}
     }
@@ -334,6 +354,9 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
     if picks.is_some() && tagent(&t).is_adapter() { (model, effort) = (None, None); } // a Claude model / effort id means nothing to another CLI
     let agent = t["agent"].as_str().and_then(Agent::from_name).unwrap_or(Agent::Claude); // prod119
     let orch = agent == Agent::Claude && t["orchestrate"].as_bool() == Some(true); // prod120
+    // prod138: the user's definition is the truth - a CLI that was not defined on this PC cannot be started, by hand, from the phone or by the 司令塔
+    if !hachiware::workers::is_enabled(&cfg, agent) { return Err(format!("{} はこの PC の「子ワーカー」に定義されていません（設定で追加できます）", hachiware::workers::label(agent))); }
+    if orch && !hachiware::workers::is_enabled(&cfg, Agent::Claude) { return Err("司令塔は Claude が必要です（設定の「子ワーカー」で Claude を有効にしてください）".into()); }
     // 3.23: template folder wins over the default folder
     let cwd = cwd.or_else(|| t["cwd"].as_str().map(String::from)).or_else(|| cfg["default_cwd"].as_str().map(String::from)).unwrap_or_else(|| ".".into());
     if !std::path::Path::new(&cwd).is_dir() { return Err(format!("cwd not found: {cwd}")); }
@@ -355,7 +378,10 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
         if let Some(v) = pick { strip_flag(&mut targs, flag); targs.push(flag.into()); targs.push(v); }
         else if agent == Agent::Claude && arg_val(&targs, flag).is_none() { if let Some(v) = cfg[key].as_str().filter(|v| valid_pick(flag, v)) { targs.push(flag.into()); targs.push(v.into()); } }
     }
-    if agent == Agent::OpenCode && arg_val(&targs, "--model").is_none() { targs.push("--model".into()); targs.push(hachiware::agents::OPENCODE_DEFAULT_MODEL.into()); }
+    // prod138: no forced model. A CLI worker follows its own configured model unless the user pinned one in 子ワーカー (a template's own --model still wins).
+    if agent.is_adapter() && arg_val(&targs, "--model").is_none() { let m = hachiware::workers::model_for(&cfg, agent); if !m.is_empty() { targs.push("--model".into()); targs.push(m); } }
+    // prod138: the 司令塔's instructions always come from the CURRENT definition (a stored template / resumed launch may carry an old one)
+    if orch { strip_flag(&mut targs, "--append-system-prompt"); targs.push("--append-system-prompt".into()); targs.push(orch_prompt(&cfg)); }
     let (run_model, run_effort) = (arg_val(&targs, "--model").unwrap_or_default(), arg_val(&targs, "--effort").unwrap_or_default());
     args.extend(targs);
     let mut note = String::new();
@@ -403,7 +429,8 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
                             let mut delegating = false;
                             if s.orch && v["is_error"] != true {
                                 use hachiware::orch::{parse, round_allowed, Parsed, MAX_ROUNDS};
-                                let p = parse(&txt);
+                                let defined = hachiware::workers::enabled(&load_cfg()); // prod138: a block may only name a worker the user defined
+                                let p = parse(&txt, &defined);
                                 if p != Parsed::None && !round_allowed(s.rounds) { s.note = format!("委譲は1回の指示につき{MAX_ROUNDS}回までです。続けるには指示を送ってください"); }
                                 else if let Parsed::Tasks(t) = p { s.rounds += 1; s.deleg = t.iter().map(|k| Deleg { child: 0, task: k.clone(), out: None }).collect(); orch_note = Some(format!("{}件を振り分けます: {}", t.len(), t.iter().map(|k| k.title.as_str()).collect::<Vec<_>>().join(" / "))); deleg_start = Some((t, s.run_cwd.clone(), s.run_perm.clone())); delegating = true; }
                                 else if let Parsed::Bad(why) = p { s.rounds += 1; orch_note = Some(format!("振り分けできませんでした: {why}")); if write_child(s, &json!({"type":"user","message":{"role":"user","content":hachiware::orch::bad_message(&why)}})).is_ok() { s.state = "running"; delegating = true; } }
@@ -426,7 +453,7 @@ fn spawn_session(sh: &Shared, name: Option<String>, cwd: Option<String>, templat
             if let Some(t) = next { record(&sh2, id, json!({"type":"hachiware_user","text":t})); auto_title(&sh2, id, &t); }
             if let Some(t) = orch_note { record(&sh2, id, json!({"type":"hachiware_orch","text":t})); }
             if let Some((tasks, cwd, perm)) = deleg_start { orch_start(&sh2, id, tasks, cwd, perm); }
-            if let Some((p, r)) = settle { orch_settle(&sh2, p, id, r); }
+            if let Some((p, r)) = settle { orch_settle(&sh2, p, id, r); let _ = end_session(&sh2, id, false); } // prod140: the answer is handed over -> the worker session ends itself (its card stays, archived); before this it sat "waiting" until killed by hand
             if save { persist(&sh2); }
         }
         // The child closed its stdout. Reap it WITHOUT the state lock held: wait() can sit for seconds while a
@@ -490,6 +517,15 @@ fn orch_settle(sh: &Shared, parent: u32, child: u32, r: Result<String, String>) 
         push_session(&mut st, parent); line
     };
     record(sh, parent, json!({"type":"hachiware_orch","text":line}));
+}
+
+/// End a session (the sidebar x / アーカイブ / prod140: a delegated worker that has answered): drop its terminals first so panes vanish, and terminate everything
+/// OUTSIDE the state lock. Child::kill does not wait; wait()/archive happen off-lock in the reader thread.
+fn end_session(sh: &Shared, sid: u32, then_drop: bool) -> Result<(), String> {
+    let tids = { let st = sh.lock().unwrap(); st.sessions.get(&sid).ok_or("no such session")?.terms.clone() };
+    for p in detach_terms(sh, &tids) { p.kill(); }
+    { let mut st = sh.lock().unwrap(); let s = st.sessions.get_mut(&sid).ok_or("no such session")?; if then_drop { s.drop_after = true; } s.stdin = None; if let Some(c) = s.child.as_mut() { let _ = c.kill(); } }
+    Ok(())
 }
 
 /// 3.4: append the finished session to the local archive (title, dates, folder, links to reports/diffs).
@@ -755,11 +791,7 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
         "kill" => {
             // session end (the sidebar x): drop its terminals first so panes vanish, and terminate everything
             // OUTSIDE the state lock. Child::kill does not wait; wait()/archive happen off-lock in the reader thread.
-            let sid = id("sid");
-            let tids = { let st = sh.lock().unwrap(); st.sessions.get(&sid).ok_or("no such session")?.terms.clone() };
-            for p in detach_terms(sh, &tids) { p.kill(); }
-            let then_drop = req["then_drop"].as_bool().unwrap_or(false); // prod78: アーカイブ on a live session = end it, then drop it once archived
-            { let mut st = sh.lock().unwrap(); let s = st.sessions.get_mut(&sid).ok_or("no such session")?; if then_drop { s.drop_after = true; } s.stdin = None; if let Some(c) = s.child.as_mut() { let _ = c.kill(); } }
+            end_session(sh, id("sid"), req["then_drop"].as_bool().unwrap_or(false))?; // prod78: then_drop = アーカイブ on a live session: end it, then drop it once archived
             Ok(json!({}))
         }
         "term_open" => term_open(sh, id("sid"), req["cols"].as_u64().unwrap_or(100) as u16, req["rows"].as_u64().unwrap_or(30) as u16).map(|t| json!({"tid":t})),
@@ -797,7 +829,8 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
             if let Some(m) = m { s.model = m; } if let Some(e) = e { s.effort = e; }
             if let Some(p) = pm { s.perm_mode = p; } if let Some(c) = cw { s.branch = git_branch(&c); s.cwd = c; }
             let info = session_info(s); broadcast(&mut st, info.to_string()); drop(st); persist(sh); Ok(json!({})) }
-        "config_get" => Ok(load_cfg()),
+        "config_get" => { let mut c = load_cfg(); if DETECT.lock().unwrap().is_null() { detect_refresh(); } c["_detect"] = detect_now(); c["_workers"] = json!(hachiware::workers::enabled(&c).iter().map(|a| a.name()).collect::<Vec<_>>()); c["_builtins"] = json!(builtin_templates(&c)); c["_remote"] = remote_status(); Ok(c) } // prod138: `_detect` / `_workers` are views for the settings screen (never saved)
+        "workers_detect" => { detect_refresh(); Ok(json!({})) } // prod138: the settings screen asks for a fresh look when the 子ワーカー list opens
         "config_set" => { let mut c = load_cfg(); if let Some(d) = req["default_cwd"].as_str() { c["default_cwd"] = d.into(); } if let Some(t) = req["theme"].as_str() { c["theme"] = t.into(); c["theme_v"] = 2.into(); }
             if let Some(r) = req["term_ratio"].as_f64() { if !(0.15..=0.85).contains(&r) { return Err(format!("invalid term_ratio: {r}")); } c["term_ratio"] = r.into(); } // prod51: the terminal pane's share of the width (the user dragged the divider)
             if let Some(t) = req["scene"].as_str() { if !matches!(t, "normal" | "focus" | "eco") { return Err(format!("invalid scene: {t}")); } c["scene"] = t.into(); } // prod19 #5: written only when the user switches
@@ -812,7 +845,6 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
             if let Some(v) = req["summary_source"].as_str() { if !matches!(v, "claude" | "local") { return Err(format!("invalid summary_source: {v}")); } c["summary_source"] = v.into(); } // prod22
             if let Some(d) = req["default_cwd"].as_str() { if !std::path::Path::new(d).is_dir() { return Err(format!("cwd not found: {d}")); } }
             if let Some(m) = pick(&req, "model")? { c["default_model"] = m.into(); } if let Some(e) = pick(&req, "effort")? { c["default_effort"] = e.into(); }
-            if let Some(t) = req["default_template"].as_str() { c["default_template"] = t.into(); }
             if let Some(z) = req["ui_zoom"].as_u64() { if !matches!(z, 80 | 90 | 100 | 110 | 125 | 150) { return Err(format!("invalid ui_zoom: {z}")); } c["ui_zoom"] = z.into(); } // prod71: 画面全体のズーム率。ドットの粒を揃えたまま拡大縮小するので、設定画面もホイールも同じ目盛りしか書けない
             // prod95: the keybindings the settings screen recorded. Every id must be a real action and every value a key
             // the UI can parse; an empty object is the reset (defaults). Duplicates are allowed on purpose - the list
@@ -829,6 +861,33 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
                 }
                 c["keybinds"] = Value::Object(out);
             }
+            // prod138: 子ワーカー. enabled = the agents defined on this PC (never empty); worker_model {agent, model} ("" = follow that CLI's own setting); worker_policy = the user's routing text
+            if !req["workers_enabled"].is_null() {
+                let arr = req["workers_enabled"].as_array().ok_or("workers_enabled must be an array")?;
+                let mut names = vec![]; for x in arr { let n = x.as_str().ok_or("workers_enabled must hold names")?; if Agent::from_name(n).is_none() || n.is_empty() { return Err(format!("invalid worker: {n}")); } names.push(n.to_string()); }
+                if names.is_empty() { return Err("子ワーカーは1つ以上必要です".into()); }
+                if !c["workers"].is_object() { c["workers"] = json!({}); } c["workers"]["enabled"] = json!(names);
+            }
+            if let Some(wm) = req["worker_model"].as_object() {
+                let a = wm.get("agent").and_then(|x| x.as_str()).and_then(Agent::from_name).filter(|a| a.is_adapter()).ok_or("worker_model.agent")?;
+                let m = wm.get("model").and_then(|x| x.as_str()).ok_or("worker_model.model")?.trim().to_string();
+                if !m.is_empty() && !hachiware::workers::model_ok(&m) { return Err(format!("invalid model: {m}")); }
+                if !c["workers"].is_object() { c["workers"] = json!({}); } if !c["workers"]["models"].is_object() { c["workers"]["models"] = json!({}); }
+                if m.is_empty() { if let Some(o) = c["workers"]["models"].as_object_mut() { o.remove(a.name()); } } else { c["workers"]["models"][a.name()] = m.into(); }
+            }
+            if let Some(p) = req["worker_policy"].as_str() { let p = p.trim(); if p.chars().count() > hachiware::workers::MAX_POLICY || p.chars().any(|ch| ch.is_control()) { return Err("invalid worker_policy".into()); }
+                if !c["workers"].is_object() { c["workers"] = json!({}); } c["workers"]["policy"] = p.into(); }
+            // prod139: the settings screen now reaches every other key. Each is checked here (the screen is not the only caller) and "" puts the key back to its built-in default.
+            if let Some(m) = req["title_llm_model"].as_str() { if m.chars().count() > 120 || m.chars().any(|ch| ch.is_control()) { return Err("invalid title_llm_model".into()); }
+                if !c["title_llm"].is_object() { c["title_llm"] = json!({"url": "http://127.0.0.1:8080"}); } c["title_llm"]["model"] = m.trim().into(); }
+            if let Some(m) = req["summary_claude_cmd"].as_str() { let m = m.trim(); if m.chars().count() > 260 || m.chars().any(|ch| ch.is_control()) { return Err("invalid summary_claude_cmd".into()); }
+                if m.is_empty() { if let Some(o) = c.as_object_mut() { o.remove("summary_claude_cmd"); } } else { c["summary_claude_cmd"] = m.into(); } }
+            for k in ["usage_anchor_5h", "usage_anchor_week"] { if let Some(v) = req[k].as_str() { let v = v.trim();
+                if v.is_empty() { if let Some(o) = c.as_object_mut() { o.remove(k); } } else { if hachiware::usage::parse_ts_off(v).is_none() { return Err(format!("invalid {k}: 2026-11-27T07:00:00+09:00 の形で書いてください")); } c[k] = v.into(); } } }
+            for (k, flag) in [("default_model", "--model"), ("default_effort", "--effort")] { if let Some(v) = req[k].as_str() {
+                if v.is_empty() { if let Some(o) = c.as_object_mut() { o.remove(k); } } else if valid_pick(flag, v) { c[k] = v.into(); } else { return Err(format!("invalid {k}: {v}")); } } }
+            if let Some(t) = req["default_template"].as_str() { if t.is_empty() { if let Some(o) = c.as_object_mut() { o.remove("default_template"); } }
+                else if c["templates"].as_array().into_iter().flatten().any(|x| x["name"] == t) { c["default_template"] = t.into(); } else { return Err(format!("no such template: {t}")); } }
             save_cfg(&c); Ok(c) }
         // prod104 (spec 6): phone link. Off unless config.json remote.enabled is true; binds a Tailscale address only (see remote.rs).
         // Only reachable over the pipe from outside the agent job (handle() above), so an agent cannot switch it on or mint a pairing QR.
@@ -845,17 +904,18 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
         // prod106: what a phone may pick when it creates a session. prod108 (user decision 2026-12-02): bypassPermissions templates are offered like any
         // other - the phone may start a fully automatic session. Folders = template folders + default folder + folders of sessions that already exist.
         "remote_choices" => { let c = load_cfg(); let dm = c["default_permission_mode"].as_str().unwrap_or("default");
-            let ts: Vec<&Value> = c["templates"].as_array().into_iter().flatten().filter(|t| t["name"].is_string()).collect();
+            let defd = hachiware::workers::enabled(&c); // prod138: the phone offers only the workers this PC's user defined (the phone has no definition screen)
+            let ts: Vec<&Value> = c["templates"].as_array().into_iter().flatten().filter(|t| t["name"].is_string() && defd.contains(&tagent(t))).collect();
             // prod121: the 司令塔 is always offered (flagged "orch"); the built-in one is added when config.json has no "orchestrate":true template
             let mut tl: Vec<Value> = ts.iter().map(|t| json!({"name":t["name"],"perm_mode":t["permission_mode"].as_str().unwrap_or(dm),"set_mode":t["permission_mode"],"cwd":t["cwd"],"orch":t["orchestrate"] == true,"agent":t["agent"],"pick":template_pick(t, dm)})).collect();
-            if !tl.iter().any(|t| t["orch"] == true) { let b = orchestrator_builtin(); if !tl.iter().any(|t| t["name"] == b["name"]) { tl.push(json!({"name":b["name"],"perm_mode":dm,"set_mode":null,"cwd":null,"orch":true,"builtin":true,"pick":template_pick(&b, dm)})); } }
+            if defd.contains(&Agent::Claude) && !tl.iter().any(|t| t["orch"] == true) { let b = orchestrator_builtin(); if !tl.iter().any(|t| t["name"] == b["name"]) { tl.push(json!({"name":b["name"],"perm_mode":dm,"set_mode":null,"cwd":null,"orch":true,"builtin":true,"pick":template_pick(&b, dm)})); } }
             // prod123: OpenCode is offered on the phone too. A config template marked "agent":"opencode" is already in the list above; when there is
             // none, add the same built-in template the PC's "＋ OpenCode" starts from (not editable on the phone, like the built-in 司令塔).
             // prod124: the same for Codex and Antigravity
-            for a in [Agent::OpenCode, Agent::Codex, Agent::Antigravity] { if !ts.iter().any(|t| t["agent"] == a.name()) { let b = agent_builtin(a); if !tl.iter().any(|t| t["name"] == b["name"]) { tl.push(json!({"name":b["name"],"perm_mode":dm,"set_mode":null,"cwd":null,"orch":false,"agent":a.name(),"builtin":true,"pick":template_pick(&b, dm)})); } } }
+            for a in [Agent::OpenCode, Agent::Codex, Agent::Antigravity].into_iter().filter(|a| defd.contains(a)) { if !ts.iter().any(|t| t["agent"] == a.name()) { let b = agent_builtin(a); if !tl.iter().any(|t| t["name"] == b["name"]) { tl.push(json!({"name":b["name"],"perm_mode":dm,"set_mode":null,"cwd":null,"orch":false,"agent":a.name(),"builtin":true,"pick":template_pick(&b, dm)})); } } }
             // prod127: the three independent choices of the new-session form (the presets above only fill them in). model ids are the ones `new` accepts for Claude.
             Ok(json!({"templates": tl, "default_template": c["default_template"], "folders": remote_folders(sh, &c),
-                "agents": [{"id":"claude","label":"Claude","models":[{"id":"sonnet","label":"Sonnet"},{"id":"opus","label":"Opus"}]},{"id":"opencode","label":"OpenCode（無料 DeepSeek）"},{"id":"codex","label":"Codex"},{"id":"antigravity","label":"Antigravity"}],
+                "agents": defd.iter().map(|a| if *a == Agent::Claude { json!({"id":"claude","label":"Claude","models":[{"id":"sonnet","label":"Sonnet"},{"id":"opus","label":"Opus"}]}) } else { json!({"id":a.name(),"label":hachiware::workers::label(*a)}) }).collect::<Vec<_>>(),
                 "efforts": EFFORTS.iter().map(|e| json!({"id":e})).collect::<Vec<_>>(),
                 "perms": [{"id":"default","label":"毎回確認"},{"id":"acceptEdits","label":"編集は自動"},{"id":"bypassPermissions","label":"全部自動"}]})) }
         // prod109: launch-template management from the phone. The phone writes only name / permission_mode / cwd; a NEW template copies command, args and
@@ -863,7 +923,7 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
         "remote_tpl_save" => { let mut c = load_cfg();
             let snap = c.clone(); // prod127: apply_picks reads the config while `ts` below borrows it mutably
             let name: String = req["name"].as_str().ok_or("name")?.trim().to_string();
-            if name.is_empty() || name.chars().count() > 40 || name.chars().any(|ch| ch.is_control()) { return Err("invalid name".into()); }
+            if name.is_empty() || name.chars().count() > 40 || name.chars().any(|ch| ch.is_control()) { return Err("テンプレート名は1〜40字で、制御文字は使えません".into()); }
             let pm = match req["permission_mode"].as_str().filter(|m| !m.is_empty()) { None => None, Some(v @ ("default" | "acceptEdits" | "plan")) => Some(v), Some("bypassPermissions") if from_ui(&req) => Some("bypassPermissions"), Some(v) => return Err(format!("invalid permission_mode: {v}")) };
             let cwd = match req["cwd"].as_str().filter(|d| !d.is_empty()) { None => None, Some(d) => { let n = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase(); Some(remote_folders(sh, &c).into_iter().find(|f| n(f) == n(d)).ok_or("folder not offered")?) } };
             let dt = c["default_template"].as_str().map(String::from);
@@ -872,9 +932,9 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
             let exists = |ts: &Vec<Value>, n: &str| ts.iter().any(|t| t["name"] == n);
             let mut t = match &orig {
                 Some(o) => { let i = ts.iter().position(|t| t["name"] == o.as_str()).ok_or("no such template")?;
-                    if *o != name { if exists(ts, &name) { return Err("name already used".into()); } if used_template(sh, o) { return Err("template is used by a session".into()); } }
+                    if *o != name { if exists(ts, &name) { return Err("同じ名前のテンプレートがあります".into()); } if used_template(sh, o) { return Err("このテンプレートを使っているセッションがあるため変更できません".into()); } }
                     ts[i].clone() }
-                None => { if exists(ts, &name) { return Err("name already used".into()); }
+                None => { if exists(ts, &name) { return Err("同じ名前のテンプレートがあります".into()); }
                     let base = dt.as_deref().and_then(|d| ts.iter().find(|t| t["name"] == d)).or(ts.first()).ok_or("no base template")?;
                     let mut b = json!({}); for k in ["command", "args", "advisor"] { if !base[k].is_null() { b[k] = base[k].clone(); } } b }
             };
@@ -890,13 +950,48 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
             // edit in place: the list order decides the default when default_template is unset
             match &orig { Some(o) => { if let Some(i) = ts.iter().position(|x| x["name"] == o.as_str()) { ts[i] = t; } if dt.as_deref() == Some(o.as_str()) && *o != name { c["default_template"] = name.into(); } } None => ts.push(t) }
             save_cfg(&c); Ok(json!({})) }
-        "remote_tpl_del" => { let mut c = load_cfg(); let name = req["name"].as_str().ok_or("name")?.to_string();
-            if used_template(sh, &name) { return Err("template is used by a session".into()); }
+        "remote_tpl_del" | "launch_tpl_del" => { let mut c = load_cfg(); let name = req["name"].as_str().ok_or("name")?.to_string();
+            if used_template(sh, &name) { return Err("このテンプレートを使っているセッションがあるため変更できません".into()); }
             let ts = c["templates"].as_array_mut().ok_or("no templates")?;
-            if ts.len() <= 1 { return Err("the last template cannot be deleted".into()); }
-            let i = ts.iter().position(|t| t["name"] == name.as_str()).ok_or("no such template")?; ts.remove(i);
+            if ts.len() <= 1 { return Err("最後の1つのテンプレートは削除できません".into()); }
+            let i = ts.iter().position(|t| t["name"] == name.as_str()).ok_or("テンプレートが見つかりません")?; ts.remove(i);
             if c["default_template"] == name.as_str() { if let Some(o) = c.as_object_mut() { o.remove("default_template"); } }
             save_cfg(&c); Ok(json!({})) }
+        // prod139: the template editor of the settings screen. One template at a time, by name (a whole-list write would overwrite what the phone changed
+        // meanwhile). The phone server only forwards a fixed command list (remote.rs), so none of these - command / args decide which program runs - is reachable from it.
+        "launch_tpl_save" => { let mut c = load_cfg(); let r = &req["template"]; let ok_s = |s: &str, n: usize| s.chars().count() <= n && !s.chars().any(|ch| ch.is_control());
+            let name = r["name"].as_str().ok_or("name")?.trim().to_string(); if name.is_empty() || !ok_s(&name, 40) { return Err("テンプレート名は1〜40字で、制御文字は使えません".into()); }
+            let agent = match r["agent"].as_str().unwrap_or("") { "" | "claude" => Agent::Claude, n => Agent::from_name(n).ok_or_else(|| format!("invalid agent: {n}"))? };
+            if !hachiware::workers::is_enabled(&c, agent) { return Err(format!("{} はこの PC の「子ワーカー」に定義されていません", hachiware::workers::label(agent))); }
+            let orch = r["orchestrate"] == true; if orch && agent != Agent::Claude { return Err("司令塔は Claude でだけ使えます".into()); }
+            let args: Vec<String> = match r["args"].as_array() { None => vec![], Some(a) => { if a.len() > 64 { return Err("too many args".into()); } let mut v = vec![]; for x in a { let x = x.as_str().ok_or("args must be strings")?; if !ok_s(x, 4000) { return Err("invalid args".into()); } v.push(x.to_string()); } v } };
+            let cwd = r["cwd"].as_str().unwrap_or("").trim().to_string(); if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() { return Err(format!("cwd not found: {cwd}")); }
+            let pm = r["permission_mode"].as_str().unwrap_or(""); if !pm.is_empty() && !(matches!(pm, "default" | "acceptEdits" | "plan") || (pm == "bypassPermissions" && from_ui(&req))) { return Err(format!("invalid permission_mode: {pm}")); }
+            let (cmd, adv) = (r["command"].as_str().unwrap_or("claude").trim().to_string(), r["advisor"].as_str().unwrap_or("").trim().to_string());
+            if agent == Agent::Claude { if cmd.is_empty() || !ok_s(&cmd, 260) { return Err("invalid command".into()); } if !adv.is_empty() && !hachiware::workers::model_ok(&adv) { return Err("invalid advisor".into()); } }
+            let orig = req["orig"].as_str().map(String::from); let dt = c["default_template"].as_str().map(String::from);
+            let ts = c["templates"].as_array_mut().ok_or("no templates")?;
+            let idx = match &orig { Some(o) => Some(ts.iter().position(|t| t["name"] == o.as_str()).ok_or("no such template")?), None => None };
+            if ts.iter().enumerate().any(|(i, t)| t["name"] == name.as_str() && Some(i) != idx) { return Err("同じ名前のテンプレートがあります".into()); }
+            if let Some(o) = orig.as_deref().filter(|o| *o != name) { if used_template(sh, o) { return Err("このテンプレートを使っているセッションがあるため変更できません".into()); } }
+            let mut t = idx.map(|i| ts[i].clone()).unwrap_or_else(|| json!({})); t["name"] = name.clone().into(); // keys this editor does not know stay as they are
+            let mut set = |k: &str, v: Option<Value>| { if let Some(o) = t.as_object_mut() { match v { Some(v) => { o.insert(k.into(), v); } None => { o.remove(k); } } } };
+            set("agent", if agent == Agent::Claude { None } else { Some(agent.name().into()) });
+            set("command", if agent == Agent::Claude { Some(cmd.into()) } else { None });
+            set("advisor", if agent == Agent::Claude && !adv.is_empty() { Some(adv.into()) } else { None });
+            set("orchestrate", if orch { Some(true.into()) } else { None });
+            set("permission_mode", if pm.is_empty() { None } else { Some(pm.into()) });
+            set("cwd", if cwd.is_empty() { None } else { Some(cwd.into()) });
+            let mut args = args; if orch { strip_flag(&mut args, "--append-system-prompt"); } // the 司令塔's instructions are regenerated at every start (spawn_session)
+            set("args", Some(args.into()));
+            match idx { Some(i) => { ts[i] = t; if dt.is_some() && dt == orig && orig.as_deref() != Some(name.as_str()) { c["default_template"] = name.clone().into(); } } None => ts.push(t) }
+            save_cfg(&c); Ok(json!({"name": name})) }
+        "launch_tpl_dup" => { let mut c = load_cfg(); let src = req["name"].as_str().ok_or("name")?.to_string();
+            let mut t = c["templates"].as_array().into_iter().flatten().find(|t| t["name"] == src.as_str()).cloned().or_else(|| builtin_templates(&c).into_iter().find(|t| t["name"] == src.as_str())).ok_or("no such template")?;
+            if tagent(&t) == Agent::Claude && t["command"].is_null() { t["command"] = "claude".into(); }
+            let base: String = src.chars().take(30).collect(); let ts = c["templates"].as_array_mut().ok_or("no templates")?;
+            let name = (1..).map(|n| if n == 1 { format!("{base} コピー") } else { format!("{base} コピー {n}") }).find(|n| !ts.iter().any(|t| t["name"] == n.as_str())).unwrap();
+            t["name"] = name.clone().into(); ts.push(t); save_cfg(&c); Ok(json!({"name": name})) }
         "remote_pair" => remote().pair(),
         "remote_revoke" => { if remote().auth.revoke(id("id")) { Ok(remote_status()) } else { Err("no such device".into()) } }
         "usage" => { let v = usage_now(sh); sh.lock().unwrap().usage = v.clone(); Ok(v) }
@@ -1013,7 +1108,7 @@ mod tests {
         let mut bypass = cfg["templates"][2].clone(); bypass["cwd"] = "D:/w".into();
         let t = apply_picks(&cfg, bypass, &pk(Some("opencode"), Some(false), Some(false))).unwrap();
         assert_eq!(tagent(&t), Agent::OpenCode); assert!(t["permission_mode"].is_null() && t["advisor"].is_null() && t["cwd"] == "D:/w", "{t}");
-        assert_eq!(arg_val(&args(&t), "--model").as_deref(), Some(hachiware::agents::OPENCODE_DEFAULT_MODEL));
+        assert!(arg_val(&args(&t), "--model").is_none(), "prod138: no model is forced on OpenCode");
         // 司令塔 / 慎重 mean nothing outside Claude: refused, not silently dropped
         assert!(apply_picks(&cfg, std.clone(), &pk(Some("codex"), Some(true), None)).is_err() && apply_picks(&cfg, std.clone(), &pk(Some("antigravity"), None, Some(true))).is_err());
         // an OpenCode template switched to Claude becomes the standard Claude launch

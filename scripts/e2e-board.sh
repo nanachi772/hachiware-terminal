@@ -18,6 +18,22 @@ sleep 1
 fail=0
 chk(){ if echo "$2" | grep -aq -- "$3"; then echo "PASS $1"; else echo "FAIL $1 :: $(echo "$2" | head -c 260)"; fail=1; fi; }
 nochk(){ if echo "$2" | grep -aq -- "$3"; then echo "FAIL $1 :: $(echo "$2" | grep -a -- "$3" | head -c 200)"; fail=1; else echo "PASS $1"; fi; }
+# prod137: the top icon cells (sidebar header row) must be pairwise disjoint, and no other top cell may contain an icon's centre.
+top_hits_check(){ local out rc; out=$(printf '%s\n' "$1" | awk '
+  $1=="hit" && $3>=40 && $5<=72 && $4<=280 { ll[n]=$2; tt[n]=$3; rr[n]=$4; bb[n]=$5; act[n]=$6; n++ }
+  END {
+    bad=0
+    for(i=0;i<n;i++){ cx=(ll[i]+rr[i])/2; cy=(tt[i]+bb[i])/2
+      for(j=0;j<n;j++) if(i!=j){
+        if(ll[i]<rr[j] && ll[j]<rr[i] && tt[i]<bb[j] && tt[j]<bb[i]){ printf "overlap %s and %s\n", act[i], act[j]; bad=1 }
+        if(cx>=ll[j] && cx<rr[j] && cy>=tt[j] && cy<bb[j]){ printf "centre of %s stolen by %s\n", act[i], act[j]; bad=1 }
+      }
+    }
+    if(n<3){ printf "too few top hits (%d)\n", n; bad=1 }
+    exit bad
+  }'); rc=$?; if [ $rc -eq 0 ] && [ -z "$out" ]; then echo "PASS $2"; else echo "FAIL $2 :: $out"; fail=1; fi; }
+hdr_hit(){ printf '%s\n' "$1" | awk -v a="$2" '$1=="hit" && $6==a && $3>=40 && $5<=72 && $4<=280 { print; exit }'; }
+hdr_xy(){ hdr_hit "$1" "$2" | awk '{printf "%d,%d", int(($2+$4)/2), int(($3+$5)/2)}'; }
 sid(){ sed 's/.*"sid":\([0-9]*\).*/\1/'; }
 new(){ $C req "{\"cmd\":\"new\",\"name\":\"$1\",\"template\":\"fake\"}" | sid; }
 snd(){ $C req "{\"cmd\":\"send\",\"sid\":$1,\"text\":\"$2\"}" >/dev/null; }
@@ -39,16 +55,45 @@ chk lane3-approval "$B" "^board-col 3 承認待ち | $S_APR\$"
 chk lane4-input-wait "$B" "^board-col 4 インプット待ち | $S_INP\$"
 chk lane5-review-holds-done-and-error "$B" "^board-col 5 レビュー待ち | $S_ERR,$S_DON\$"
 # -------- 2. the toggle: normal -> Board -> normal, by clicking the SAME point
-N=$($UI --png "$E/ui-board-0-normal-with-button.png" --sid $S_INP --dump-hits 2>&1)
-BT=$(echo "$N" | grep -a ' board_toggle$' | head -1)
+N=$($UI --png "$E/p137-dot-normal.png" --sid $S_INP --dump-hits 2>&1)
+top_hits_check "$N" "top-icons-do-not-overlap-dot-normal"
+BT=$(hdr_hit "$N" board_toggle)
 chk toggle-button-in-the-list-header "$BT" 'board_toggle'
+chk dot-header-has-picker "$(hdr_hit "$N" agent_menu)" 'agent_menu$'
+chk dot-header-has-archive "$(hdr_hit "$N" arch_open)" 'arch_open$'
+chk dot-header-has-new "$(hdr_hit "$N" new)" ' new$'
 CX=$(echo "$BT" | awk '{printf "%d", int(($2+$4)/2)}'); CY=$(echo "$BT" | awk '{printf "%d", int(($3+$5)/2)}')
 X1=$($UI --png data-test-board/t1.png --sid $S_INP --click "$CX,$CY" --dump-board 2>&1)
+chk board-centre-clicks-board-toggle "$X1" '^click .* -> board_toggle$'
 chk click-enters-board "$X1" '^board on=1 drawer=0 '
-BB=$($UI --png data-test-board/t2.png --board --dump-hits 2>&1)
-chk board-view-has-the-button-at-the-same-spot "$(echo "$BB" | grep -a ' board_toggle$')" "^hit $(echo "$BT" | cut -d' ' -f2-5) board_toggle\$"
+BB=$($UI --png "$E/p137-dot-board.png" --board --dump-hits 2>&1)
+top_hits_check "$BB" "top-icons-do-not-overlap-dot-board"
+chk board-view-has-the-button-at-the-same-spot "$(hdr_hit "$BB" board_toggle)" "^hit $(echo "$BT" | cut -d' ' -f2-5) board_toggle\$"
 X2=$($UI --png data-test-board/t3.png --board --click "$CX,$CY" --dump-board 2>&1)
+chk board-view-centre-clicks-board-toggle "$X2" '^click .* -> board_toggle$'
 chk second-click-returns "$X2" '^after click:'; chk second-click-board-off "$(echo "$X2" | grep -a '^board on=' | tail -1)" '^board on=0 '
+# the other top icons resolve to themselves at their centres too (Board is proven by the click above)
+AM=$($UI --png data-test-board/t-agent.png --sid $S_INP --click "$(hdr_xy "$N" agent_menu)" --settle 200 2>&1)
+chk top-picker-centre-clicks-agent-menu "$AM" '^click .* -> agent_menu$'
+AR=$($UI --png data-test-board/t-arch.png --sid $S_INP --click "$(hdr_xy "$N" arch_open)" --settle 200 2>&1)
+chk top-archive-centre-clicks-arch-open "$AR" '^click .* -> arch_open$'
+# -------- 2b. prod137: the non-dot look (--flat) also reaches Board, with the same cell in both views and disjoint top icons
+FN=$($UI --png "$E/p137-flat-normal.png" --flat --sid $S_INP --dump-hits 2>&1)
+top_hits_check "$FN" "top-icons-do-not-overlap-flat-normal"
+chk flat-toggle-button-in-the-list-header "$(hdr_hit "$FN" board_toggle)" 'board_toggle$'
+chk flat-header-has-picker "$(hdr_hit "$FN" agent_menu)" 'agent_menu$'
+chk flat-header-has-orchestrator "$(hdr_hit "$FN" new_orch)" 'new_orch$'
+chk flat-header-has-new "$(hdr_hit "$FN" new)" ' new$'
+FC=$(hdr_xy "$FN" board_toggle)
+FX1=$($UI --png data-test-board/t-flat1.png --flat --sid $S_INP --click "$FC" --dump-board 2>&1)
+chk flat-click-centre-clicks-board-toggle "$FX1" '^click .* -> board_toggle$'
+chk flat-click-enters-board "$FX1" '^board on=1 drawer=0 '
+FB=$($UI --png "$E/p137-flat-board.png" --flat --board --dump-hits 2>&1)
+top_hits_check "$FB" "top-icons-do-not-overlap-flat-board"
+chk flat-board-view-same-spot "$(hdr_hit "$FB" board_toggle)" "^hit $(hdr_hit "$FN" board_toggle | cut -d' ' -f2-5) board_toggle\$"
+FX2=$($UI --png data-test-board/t-flat2.png --flat --board --click "$FC" --dump-board 2>&1)
+chk flat-board-centre-clicks-board-toggle "$FX2" '^click .* -> board_toggle$'
+chk flat-second-click-returns "$(echo "$FX2" | grep -a '^board on=' | tail -1)" '^board on=0 '
 # the normal view is still the sidebar + chat (no Board lanes)
 nochk normal-view-has-no-lane-hits "$N" ' board_pick '
 # the sidebar is folded in Board mode: no session card hits, no archive box

@@ -37,6 +37,9 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
         out(&serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":format!("こんにちは、OK です。(受け取った指示: {text})")}]}}).to_string());
+        if text.contains("show-sysprompt") { // prod138: lets an e2e read the 司令塔's instructions this process was started with
+            out(&serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":format!("SYSPROMPT[{}]", flag("--append-system-prompt").unwrap_or_else(|| "NONE".into()))}]}}).to_string());
+        }
         if text.contains("mdtest") { // prod114: a reply with a table, a code fence and inline marks
             let body = "## 結果のまとめ\n次の表と `inline code` を見てください。**太字**と*斜体*も使います。\n\n| 名前 | 点数 | メモ |\n|---|:--:|---|\n| りんご | 10 | **赤い** |\n| Banana | 200 | long note here |\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n- 箇条書き一\n- 箇条書き二\nおしまい";
             out(&serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":body}]}}).to_string());

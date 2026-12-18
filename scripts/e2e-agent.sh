@@ -8,7 +8,7 @@ export HACHIWARE_CTL_FULL=1 HACHIWARE_HOME="$R/data-test-agent" HACHIWARE_PIPE=h
 W="$(cd "${TMPDIR:-/tmp}" && pwd -W)/hachiware-e2e-agent-work"; rm -rf data-test-agent "$W"; mkdir -p data-test-agent "$W"
 echo "secret-token-from-file" > "$W/memo.txt"
 cat > data-test-agent/config.json <<JSON
-{"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":[]}]}
+{"workers":{"enabled":["claude","opencode","codex","antigravity"],"models":{"opencode":"opencode/deepseek-v4.1-flash-free"}},"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":[]}]}
 JSON
 C="$T/hachiware-ctl.exe"; fail=0
 chk(){ if echo "$2" | grep -aq -- "$3"; then echo "PASS $1"; else echo "FAIL $1 :: $(echo "$2" | head -c 600)"; fail=1; fi; }

@@ -20,3 +20,4 @@ pub mod usage;
 pub mod usage_api;
 pub mod vt;
 pub mod voice;
+pub mod workers;

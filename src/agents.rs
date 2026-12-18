@@ -5,8 +5,6 @@
 //! To add an agent: add a variant to `Agent`, its arg builder and its `translate` function here, and a branch in agent.rs.
 use serde_json::{json, Value};
 
-pub const OPENCODE_DEFAULT_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Agent { Claude, OpenCode, Codex, Antigravity }
 impl Agent {

@@ -9,7 +9,7 @@ rm -rf data-test; mkdir -p data-test
 # prod42: fixed usage windows; anchors pinned to "now" so the relative-time fixture stays inside (5 h cell began 1 h ago, week 3 d ago)
 A5=$(date -u -d "1 hour ago" +%Y-%m-%dT%H:%M:%SZ); A7=$(date -u -d "3 days ago" +%Y-%m-%dT%H:%M:%SZ)
 cat > data-test/config.json <<JSON
-{"usage_anchor_5h":"$A5","usage_anchor_week":"$A7","default_cwd":"$R","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake-edit","command":"$T/fake-claude.exe","args":[],"permission_mode":"acceptEdits"},{"name":"fake","command":"$T/fake-claude.exe","args":["--model","sonnet"],"advisor":"opus"},{"name":"silent","command":"cmd","args":["/c","exit","0"]}]}
+{"workers":{"enabled":["claude","opencode","codex","antigravity"]},"usage_anchor_5h":"$A5","usage_anchor_week":"$A7","default_cwd":"$R","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake-edit","command":"$T/fake-claude.exe","args":[],"permission_mode":"acceptEdits"},{"name":"fake","command":"$T/fake-claude.exe","args":["--model","sonnet"],"advisor":"opus"},{"name":"silent","command":"cmd","args":["/c","exit","0"]}]}
 JSON
 C="$T/hachiware-ctl.exe"; fail=0
 chk(){ if echo "$2" | grep -q -- "$3"; then echo "PASS $1"; else echo "FAIL $1 :: $2"; fail=1; fi; }

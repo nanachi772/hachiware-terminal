@@ -1,6 +1,7 @@
 #!/bin/bash
 # prod120: E2E for the orchestrator (司令塔). The orchestrator is the fake Claude (it ends a turn with a delegation block when told to);
 # the workers are the REAL opencode (needs network + the free provider) except the failure / timeout phases, which break opencode on purpose.
+# prod138: the real-opencode phases pin the model on purpose. Unpinned, this PC's opencode serve picks big-pickle (not the TUI's recent model), which sometimes runs `ls` through the shell and then waits for an approval this script does not give.
 cd "$(dirname "$0")/.." || exit 1
 R=$(pwd -W); . "$R/scripts/e2e-bin.sh"; use_bins
 export HACHIWARE_CTL_FULL=1 HACHIWARE_PIPE=hachiware-test-orch
@@ -10,7 +11,7 @@ C="$T/hachiware-ctl.exe"; fail=0
 chk(){ if echo "$2" | grep -aq -- "$3"; then echo "PASS $1"; else echo "FAIL $1 :: $(echo "$2" | head -c 700)"; fail=1; fi; }
 nchk(){ if echo "$2" | grep -aq -- "$3"; then echo "FAIL $1 :: unexpected '$3'"; fail=1; else echo "PASS $1"; fi; }
 cfg(){ cat > "$1/config.json" <<JSON
-{"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":[]},{"name":"orch-fake","command":"$T/fake-claude.exe","orchestrate":true,"args":[]}]}
+{"workers":{"enabled":["claude","opencode","codex","antigravity"],"models":{"opencode":"opencode/deepseek-v4.1-flash-free"}},"default_cwd":"$W","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":[]},{"name":"orch-fake","command":"$T/fake-claude.exe","orchestrate":true,"args":[]}]}
 JSON
 }
 turns(){ $C req '{"cmd":"list"}' | grep -ao "\"id\":$1,[^}]*\"turns\":[0-9]*" | grep -ao '"turns":[0-9]*' | cut -d: -f2; }
@@ -83,23 +84,23 @@ wait_turns 1 8 40; sleep 2
 chk limit-resets-on-new-instruction "$($C req '{"cmd":"list"}' | grep -ao '"parent":1' | wc -l)" '^6$'
 # the plain (non-dot) look's header door (--flat paints it; every shipped theme is dot): drawn, clear of the label and its neighbours, and it makes a 司令塔
 "$T/hachiware.exe" --png "$E/ui-p125-flat-theme.png" --flat --dump-hits 2>/dev/null > data-test-orch/p4-hits.txt
-chk flat-door-hit "$(cat data-test-orch/p4-hits.txt)" 'hit 78 44 134 68 new_orch'
-chk flat-cli-door-moved-clear "$(cat data-test-orch/p4-hits.txt)" 'hit 138 44 190 68 agent_menu'
-chk flat-click-makes-orch "$("$T/hachiware.exe" --png "$E/ui-p125-flat-after-click.png" --flat --click 100,56 2>/dev/null)" 'click (100,56) -> new_orch'
+chk flat-door-hit "$(cat data-test-orch/p4-hits.txt)" 'hit 196 44 228 68 new_orch'
+chk flat-cli-door-moved-clear "$(cat data-test-orch/p4-hits.txt)" 'hit 124 44 156 68 agent_menu'
+chk flat-click-makes-orch "$("$T/hachiware.exe" --png "$E/ui-p125-flat-after-click.png" --flat --click 212,56 2>/dev/null)" 'click (212,56) -> new_orch'
 chk flat-orch-session-exists "$($C req '{"cmd":"list"}' | grep -ao '"id":[0-9]*,[^}]*"orch":true' | wc -l)" '^[2-9]$'
 stop; unset HACHIWARE_OPENCODE
 
-echo "== phase 5 (prod129): the orchestrator picks the worker per task - omitted agent = opencode, claude = a Claude worker (fake Claude here: no Pro quota used) =="
+echo "== phase 5 (prod129): the orchestrator picks the worker per task - omitted agent = the first defined worker (claude), claude = a Claude worker (fake Claude here: no Pro quota used) =="
 export HACHIWARE_OPENCODE=opencode-does-not-exist; start p5
 $C req '{"cmd":"new","agent":"orchestrator","name":"司令塔"}' >/dev/null
 MX='[{"title":"既定","prompt":"x"},{"agent":"claude","title":"難所","prompt":"y"},{"agent":"gpt","title":"x","prompt":"z"}]'
 $C req "{\"cmd\":\"send\",\"sid\":1,\"text\":\"delegate:${MX//\"/\\\"}\"}" >/dev/null
 wait_turns 1 2 30; dump 1 > data-test-orch/p5-bad.txt
-chk unknown-agent-reported "$(cat data-test-orch/p5-bad.txt)" 'opencode / claude / codex / antigravity'
+chk unknown-agent-reported "$(cat data-test-orch/p5-bad.txt)" '定義されていません'
 MX='[{"title":"既定","prompt":"x"},{"agent":"claude","title":"難所","prompt":"y"}]'
 $C req "{\"cmd\":\"send\",\"sid\":1,\"text\":\"delegate:${MX//\"/\\\"}\"}" >/dev/null
 wait_turns 1 4 40; sleep 1; dump 1 > data-test-orch/p5.txt
-chk omitted-agent-is-opencode "$(cat data-test-orch/p5.txt)" '既定（opencode・失敗）'
+chk omitted-agent-is-first-defined-claude "$(cat data-test-orch/p5.txt)" '既定（claude・成功）' # prod138: omitted = the first DEFINED worker, no longer a hard-wired opencode
 chk claude-worker-ran "$(cat data-test-orch/p5.txt)" '難所（claude・成功）'
 chk claude-worker-started "$($C req '{"cmd":"list"}' | grep -ao '"parent":1' | wc -l)" '^2$'
 stop; unset HACHIWARE_OPENCODE

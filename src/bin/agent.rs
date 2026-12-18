@@ -2,7 +2,7 @@
 //! `hachiware-agent --agent opencode|codex|antigravity [--model M] [--permission-mode P] [--resume SID [--fork-session]]`
 //! stdin : {"type":"user","message":{"role":"user","content":"..."}} per line (the host's send format)
 //! stdout: system/init, assistant, user/tool_result and one result per turn. It stays alive between turns (stdout closing = the session is over).
-use hachiware::agents::{agent_result, agy_args, agy_mode_ok, agy_translate, codex_args, codex_translate, opencode_api_translate, opencode_args, opencode_asks, opencode_model_ref, opencode_permission_env, opencode_reply_from_response, opencode_result, opencode_translate, Agent, OcTurn, OPENCODE_DEFAULT_MODEL};
+use hachiware::agents::{agent_result, agy_args, agy_mode_ok, agy_translate, codex_args, codex_translate, opencode_api_translate, opencode_args, opencode_asks, opencode_model_ref, opencode_permission_env, opencode_reply_from_response, opencode_result, opencode_translate, Agent, OcTurn};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -15,7 +15,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flag = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     let Some(agent) = Agent::from_name(&flag("--agent").unwrap_or_default()).filter(|a| a.is_adapter()) else { eprintln!("hachiware-agent: --agent opencode|codex|antigravity"); std::process::exit(2) };
-    let model = flag("--model").unwrap_or_else(|| if agent == Agent::OpenCode { OPENCODE_DEFAULT_MODEL.into() } else { String::new() }); // Codex / Antigravity: empty = the CLI's own default model
+    let model = flag("--model").unwrap_or_default(); // prod138: empty = the CLI's own configured model, for every agent (no model is forced any more)
     let perm = flag("--permission-mode").unwrap_or_else(|| "default".into());
     let mut sid = flag("--resume").unwrap_or_default();
     let mut fork = !sid.is_empty() && args.iter().any(|a| a == "--fork-session"); // only the first turn forks; afterwards the new session id is used
@@ -171,10 +171,10 @@ fn serve_mode(bin: &str, model: &str, perm: &str, mut sid: String, mut fork: boo
                     if serve.is_none() { serve = Some(start_serve(bin, perm, &tx)?); }
                     let sv = serve.as_ref().unwrap();
                     if sid.is_empty() || fork {
-                        let r = if fork { sv.call("POST", &format!("/api/session/{sid}/fork"), Some(&json!({})))? } else { sv.call("POST", "/api/session", Some(&json!({"model": opencode_model_ref(model)})))? };
+                        let r = if fork { sv.call("POST", &format!("/api/session/{sid}/fork"), Some(&json!({})))? } else { sv.call("POST", "/api/session", Some(&if model.is_empty() { json!({}) } else { json!({"model": opencode_model_ref(model)}) }))? };
                         sid = r["data"]["id"].as_str().ok_or("opencode: session id missing")?.to_string(); fork = false; init(&sid);
                     }
-                    let _ = sv.call("POST", &format!("/api/session/{sid}/model"), Some(&json!({"model": opencode_model_ref(model)}))); // the template's model, also for a resumed session
+                    if !model.is_empty() { let _ = sv.call("POST", &format!("/api/session/{sid}/model"), Some(&json!({"model": opencode_model_ref(model)}))); } // an explicit pick, also for a resumed session; none = opencode's own configured model
                     sv.call("POST", &format!("/api/session/{sid}/prompt"), Some(&json!({"text": text})))?; Ok(())
                 })();
                 match r { Ok(()) => act = Some(Active { t: OcTurn { sid: sid.clone(), ..Default::default() }, tools: HashMap::new(), t0: std::time::Instant::now(), asks: HashMap::new() }), Err(e) => fail(&e) }

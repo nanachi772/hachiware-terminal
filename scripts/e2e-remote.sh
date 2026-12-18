@@ -20,7 +20,7 @@ description: e2e command
 body
 " > data-test-remote/home/.claude/commands/hello.md
 cat > data-test-remote/config.json <<JSON
-{"default_cwd":"$R","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":["--model","sonnet"]},{"name":"fake-bypass","command":"$T/fake-claude.exe","args":["--model","sonnet"],"permission_mode":"bypassPermissions"}]}
+{"workers":{"enabled":["claude","opencode","codex","antigravity"]},"default_cwd":"$R","summary_source":"local","title_llm":{"url":"http://127.0.0.1:18089","model":""},"templates":[{"name":"fake","command":"$T/fake-claude.exe","args":["--model","sonnet"]},{"name":"fake-bypass","command":"$T/fake-claude.exe","args":["--model","sonnet"],"permission_mode":"bypassPermissions"}]}
 JSON
 C="$T/hachiware-ctl.exe"; fail=0
 chk(){ if echo "$2" | grep -q -- "$3"; then echo "PASS $1"; else echo "FAIL $1 :: $2"; fail=1; fi; }
