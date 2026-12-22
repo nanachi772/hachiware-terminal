@@ -290,7 +290,8 @@ fn template_save(cx: &Ctx, s: &mut TcpStream, b: &Value) {
     if let Some(c) = b["cwd"].as_str() { req["cwd"] = c.into(); }
     // prod127: a template is agent (+ Claude model) + permission + 司令塔 + 慎重 + folder; only these reach the host, each checked against the same short lists the create form offers
     if let Some(a) = b.get("agent").filter(|a| !a.is_null()) { let Some(a) = a.as_str().filter(|a| ["claude", "opencode", "codex", "antigravity"].contains(a)) else { return jresp(s, 400, json!({"ok":false,"error":"bad agent"})) }; req["agent"] = a.into(); }
-    if let Some(m) = b.get("model").filter(|m| !m.is_null()) { let Some(m) = m.as_str().filter(|m| ["sonnet", "opus"].contains(m)) else { return jresp(s, 400, json!({"ok":false,"error":"bad model"})) }; req["model"] = m.into(); }
+    let agy = b["agent"] == "antigravity"; // prod141: an agy id ("" = none); a template only writes config.json, the host checks it again
+    if let Some(m) = b.get("model").filter(|m| !m.is_null()) { let Some(m) = m.as_str().filter(|m| if agy { crate::workers::model_ok(m) && !m.starts_with('-') } else { ["sonnet", "opus"].contains(m) }) else { return jresp(s, 400, json!({"ok":false,"error":"bad model"})) }; req["model"] = m.into(); }
     for k in ["orch", "careful"] { if let Some(v) = b.get(k).filter(|v| !v.is_null()) { let Some(v) = v.as_bool() else { return jresp(s, 400, json!({"ok":false,"error":"bad option"})) }; req[k] = v.into(); } }
     if let Some(e) = b.get("effort").filter(|e| !e.is_null()) { let Some(e) = e.as_str().filter(|e| e.is_empty() || EFFORTS.contains(e)) else { return jresp(s, 400, json!({"ok":false,"error":"bad effort"})) }; req["effort"] = e.into(); }
     let mut b2 = b.clone(); if b2["permission_mode"] == "" { b2["permission_mode"] = Value::Null; }
@@ -330,8 +331,15 @@ fn create(cx: &Ctx, s: &mut TcpStream, b: &Value) {
     let agent = match b.get("agent").filter(|a| !a.is_null()) { None => None, Some(a) => { let Some(a) = a.as_str().filter(|a| ch["agents"].as_array().into_iter().flatten().any(|x| x["id"] == *a)) else { return bad(s, "agent not offered") }; req["agent"] = a.into(); Some(a) } };
     for k in ["orch", "careful"] { match b.get(k).filter(|v| !v.is_null()) { None => {} Some(v) => { let Some(v) = v.as_bool() else { return bad(s, "bad option") }; req[k] = v.into(); } } }
     if let Some(m) = b.get("model").filter(|m| !m.is_null()) {
-        let Some(m) = m.as_str().filter(|m| ["sonnet", "opus"].contains(m)) else { return bad(s, "bad model") };
-        if agent.is_some_and(|a| a != "claude") { return bad(s, "model is for Claude only"); }
+        let Some(m) = m.as_str() else { return bad(s, "bad model") };
+        if agent == Some("antigravity") { // prod141: only what this PC offers: agy's own list, or a model a template already carries
+            let listed = ch["agents"].as_array().into_iter().flatten().any(|x| x["id"] == "antigravity" && x["variants"].as_array().into_iter().flatten().any(|v| v == m))
+                || ch["templates"].as_array().into_iter().flatten().any(|x| x["pick"]["agent"] == "antigravity" && x["pick"]["model"] == m);
+            if !m.is_empty() && !listed { return bad(s, "bad model"); }
+        } else {
+            if !["sonnet", "opus"].contains(&m) { return bad(s, "bad model"); }
+            if agent.is_some_and(|a| a != "claude") { return bad(s, "model is for Claude only"); }
+        }
         req["model"] = m.into();
     }
     if let Some(e) = b.get("effort").filter(|e| !e.is_null()) { let Some(e) = e.as_str().filter(|e| e.is_empty() || EFFORTS.contains(e)) else { return bad(s, "bad effort") }; req["effort"] = e.into(); }

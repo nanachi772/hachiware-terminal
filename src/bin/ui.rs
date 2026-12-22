@@ -707,6 +707,7 @@ fn tip_text(a: &Act, m: &Model) -> Option<String> {
         Act::NewOrchTog => Some(format!("司令塔: {}（作業ごとに振り分ける。Claude のみ）", if m.np.orch { "オン" } else { "オフ" })),
         Act::NewPerm(k) => Some(format!("自動設定: {}", perm_label(PERM_PICKS[(*k).min(PERM_PICKS.len() - 1)]))),
         Act::NewMk(k) => Some(format!("モデル: {}", NEW_MODELS[(*k).min(NEW_MODELS.len() - 1)].0)),
+        Act::NewAgy(id) => Some(format!("モデル: {}{}", pick_label(id), if !agy_ids(&m.cfg).is_empty() { "" } else if m.cfg["_detect"]["done"] != true { "（一覧を確認中）" } else { "（一覧なし: agy 未ログインなど）" })),
         Act::NewEff(k) => Some(format!("エフォート: {}{}", if *k == 0 { "既定" } else { EFFORT_PICKS[(*k - 1).min(EFFORT_PICKS.len() - 1)] }, if m.np.claude() { "" } else { "（Claude のみ）" })),
         Act::JumpUnread => Some(format!("未読へ移動（{}件）", m.sessions.values().filter(|s| s.unread > 0).count())),
         Act::Usage => usage_tip(&m.usage), // prod21/48: the gauge face carries no numbers; the hover carries the percentage only
@@ -735,17 +736,24 @@ fn scene_label(s: Scene) -> &'static str { match s { Scene::Normal => "動く", 
 fn pend_start(s: &Sess) -> bool { s.state != "done" && (s.model != s.run_model || s.effort != s.run_effort || (!s.run_perm.is_empty() && s.perm_mode != s.run_perm) || (!s.run_cwd.is_empty() && s.cwd != s.run_cwd)) }
 /// prod127 / prod130: the new-session popup's independent picks (the door "+ 選ぶ"), in the order the popup draws them: 司令塔 switch, permission, model, effort. Reset every time it opens.
 /// eff: 0 = Claude Code's own default, 1.. = EFFORT_PICKS[eff - 1].
-#[derive(Clone, Copy, Default)] struct NewPick { mk: usize, perm: usize, orch: bool, eff: usize }
+/// agm / top (prod141): Antigravity's chosen id ("" = none sent; model and depth are both in the id) and the scroll of its name list.
+#[derive(Clone, Default)] struct NewPick { mk: usize, perm: usize, orch: bool, eff: usize, agm: String, top: usize }
+/// prod141: the ids `agy models` returned (empty = not looked yet, signed out or failed)
+fn agy_ids(cfg: &Value) -> Vec<String> { cfg["_detect"]["agents"]["antigravity"]["models"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
+const AGY_ROW: f32 = 26.0;
+fn agy_vis(h: f32) -> usize { (((h - BAR_H - 46.0) / AGY_ROW).floor() as usize).max(3) }
 /// (label, agent, Claude model). Rows are in the order the popup draws them.
 const NEW_MODELS: [(&str, &str, &str); 5] = [("Claude Sonnet", "claude", "sonnet"), ("Claude Opus", "claude", "opus"), ("OpenCode", "opencode", ""), ("Codex", "codex", ""), ("Antigravity", "antigravity", "")];
 /// prod138: the NEW_MODELS rows this PC's user defined as workers (settings 子ワーカー). An agent that is not defined cannot be picked by hand either.
 fn new_model_idx(cfg: &Value) -> Vec<usize> { let on = workers::enabled(cfg); (0..NEW_MODELS.len()).filter(|&k| Agent::from_name(NEW_MODELS[k].1).is_some_and(|a| on.contains(&a))).collect() }
 impl NewPick {
     fn claude(&self) -> bool { NEW_MODELS[self.mk.min(NEW_MODELS.len() - 1)].1 == "claude" }
+    fn agy(&self) -> bool { NEW_MODELS[self.mk.min(NEW_MODELS.len() - 1)].1 == "antigravity" }
     /// the `new` request for these picks: explicit agent / model / permission / 司令塔 / 慎重, no template (the host starts from its default template and applies them)
     fn request(&self, token: &str) -> Value {
         let (_, agent, model) = NEW_MODELS[self.mk.min(NEW_MODELS.len() - 1)]; let cl = agent == "claude";
         let mut v = json!({"cmd":"new","agent":agent,"permission_mode":PERM_PICKS[self.perm.min(PERM_PICKS.len() - 1)],"orch":cl && self.orch,"ui_token":token});
+        if agent == "antigravity" && !self.agm.is_empty() { v["model"] = self.agm.as_str().into(); }
         if cl { v["model"] = model.into(); v["effort"] = if self.eff == 0 { "" } else { EFFORT_PICKS[(self.eff - 1).min(EFFORT_PICKS.len() - 1)] }.into(); } v
     }
 }
@@ -799,7 +807,7 @@ fn frame_c(th: &Theme) -> u32 { if is_light(th.bg) { mix(th.bg, th.text, 0.8) } 
 fn mix(a: u32, b: u32, t: f32) -> u32 { let ch = |s: u32| (((a >> s & 255) as f32 * (1.0 - t) + (b >> s & 255) as f32 * t).round() as u32) & 255; ch(16) << 16 | ch(8) << 8 | ch(0) }
 struct G { d2d: ID2D1Factory, dw: IDWriteFactory, ui: IDWriteTextFormat, ui_b: IDWriteTextFormat, ui_s: IDWriteTextFormat, ui_h: IDWriteTextFormat, mono: IDWriteTextFormat, mono_s: IDWriteTextFormat, tf: IDWriteTextFormat, tf_b: IDWriteTextFormat, cw: f32, ch: f32, mono_name: Vec<u16> }
 // prod116: MdCopy(sid, block key, fence index) = the copy button of fence #3 of chat block #2
-#[derive(Clone)] enum Act { BoardPin, Select(u32), New, AgentMenu, NewMk(usize), NewPerm(usize), NewOrchTog, NewEff(usize), NewGo, NewOrch, Kill(u32), Resume(u32), Drop(u32), Archive(u32), JumpUnread, Unqueue(u32, usize), OpenTerm, Open(String, String), BlockPrev(u32), BlockNext(u32), BlockCopy(u32), BlockLive(u32), MdCopy(u32, usize, usize), Tool(u32, usize), Answer(u32, String, bool), AnswerAlways(u32, String), FocusChat, FocusTerm(u32), CloseTerm(u32), WinMin, WinMax, WinClose, ArchOpen, ArchShut, ArchSearch, ArchSidePick(usize), ArchClose, ArchPick(usize), ArchBack, ArchNew(String), Scene, Panel(u32), Mascot, Jump(usize), BoardToggle, BoardPick(u32), BoardClose, BoardDone(u32),
+#[derive(Clone)] enum Act { BoardPin, Select(u32), New, AgentMenu, NewMk(usize), NewPerm(usize), NewOrchTog, NewEff(usize), NewAgy(String), NewGo, NewOrch, Kill(u32), Resume(u32), Drop(u32), Archive(u32), JumpUnread, Unqueue(u32, usize), OpenTerm, Open(String, String), BlockPrev(u32), BlockNext(u32), BlockCopy(u32), BlockLive(u32), MdCopy(u32, usize, usize), Tool(u32, usize), Answer(u32, String, bool), AnswerAlways(u32, String), FocusChat, FocusTerm(u32), CloseTerm(u32), WinMin, WinMax, WinClose, ArchOpen, ArchShut, ArchSearch, ArchSidePick(usize), ArchClose, ArchPick(usize), ArchBack, ArchNew(String), Scene, Panel(u32), Mascot, Jump(usize), BoardToggle, BoardPick(u32), BoardClose, BoardDone(u32),
     // prod20: settings screen (open / close / a row), model & effort menu (open / close / pick), and the click-eater behind an overlay
     Ed(usize), // prod139: every hit inside the template editor / pairing panel (ed_act decodes the number)
     SetOpen, SetClose, SetRow(usize), ModelMenu(u32), MenuClose, PickModel(u32, &'static str), PickEffort(u32, &'static str), PickPerm(u32, &'static str), Usage, UsageBar(usize), Divider, BandCwd(u32), BandBranch(u32), BandPerm(u32), EffortMenu(u32), OpenLogs, OpenWorkdir, CardMenu(u32), Fork(u32), Send, PickFont(usize), FontClose, Mic, NoticeCopy, NoticeClose, AskYes, AskNo, KeyOpen, KeyRow(usize), KeyResetAll, KeyClose, FindField(u8), FindNext, FindPrev, FindOne, FindAll, FindClose, Nop } // prod9: the integrated title bar's three buttons join the same table as everything else
@@ -1008,7 +1016,7 @@ fn sel_up(m: &mut Model) {
 /// short name for an action, used by --dump-hits and --click output so scripts can assert on it
 fn act_label(a: &Act) -> String {
     match a {
-        Act::Select(i) => format!("select {i}"), Act::New => "new".to_string(), Act::AgentMenu => "agent_menu".to_string(), Act::NewMk(i) => format!("new_mk {i}"), Act::NewPerm(i) => format!("new_perm {i}"), Act::NewOrchTog => "new_orch_tog".to_string(), Act::NewEff(i) => format!("new_eff {i}"), Act::NewGo => "new_go".to_string(), Act::NewOrch => "new_orch".to_string(), Act::Kill(i) => format!("kill {i}"), Act::Resume(i) => format!("resume {i}"), Act::Drop(i) => format!("drop {i}"), Act::Archive(i) => format!("archive {i}"), Act::JumpUnread => "jump_unread".to_string(), Act::Unqueue(i, n) => format!("unqueue {i} {n}"),
+        Act::Select(i) => format!("select {i}"), Act::New => "new".to_string(), Act::AgentMenu => "agent_menu".to_string(), Act::NewMk(i) => format!("new_mk {i}"), Act::NewAgy(id) => format!("new_agy {}", if id.is_empty() { "-" } else { id }), Act::NewPerm(i) => format!("new_perm {i}"), Act::NewOrchTog => "new_orch_tog".to_string(), Act::NewEff(i) => format!("new_eff {i}"), Act::NewGo => "new_go".to_string(), Act::NewOrch => "new_orch".to_string(), Act::Kill(i) => format!("kill {i}"), Act::Resume(i) => format!("resume {i}"), Act::Drop(i) => format!("drop {i}"), Act::Archive(i) => format!("archive {i}"), Act::JumpUnread => "jump_unread".to_string(), Act::Unqueue(i, n) => format!("unqueue {i} {n}"),
         Act::Open(t, _) => format!("open {t}"), Act::BlockPrev(t) => format!("block_prev {t}"), Act::BlockNext(t) => format!("block_next {t}"), Act::BlockCopy(t) => format!("block_copy {t}"), Act::BlockLive(t) => format!("block_live {t}"), Act::MdCopy(sid, key, i) => format!("md_copy {sid} {key} {i}"),
         Act::OpenTerm => "open_term".to_string(), Act::Tool(_, _) => "tool".to_string(), Act::Answer(..) => "answer".to_string(),
         Act::AnswerAlways(..) => "answer_always".to_string(), Act::FocusChat => "focus_chat".to_string(), Act::Send => "send".to_string(), Act::NoticeCopy => "notice_copy".to_string(), Act::NoticeClose => "notice_close".to_string(), Act::AskYes => "ask_yes".to_string(), Act::AskNo => "ask_no".to_string(), Act::OpenLogs => "open_logs".to_string(), Act::CardMenu(i) => format!("card_menu {i}"), Act::Fork(i) => format!("fork {i}"), Act::OpenWorkdir => "open_workdir".to_string(), Act::EffortMenu(i) => format!("effort_menu {i}"), Act::PickFont(i) => format!("pick_font {i}"), Act::FontClose => "font_close".to_string(), Act::Mic => "mic".to_string(),
@@ -2082,7 +2090,7 @@ impl Frame<'_> {
         if !m.agent_menu { return; }
         let dr = self.hits.iter().filter(|hh| matches!(hh.a, Act::AgentMenu)).max_by(|a, b| a.r.top.total_cmp(&b.r.top)).map(|hh| hh.r) /* the dot look has its door at the list foot, the others in the header */.unwrap_or_else(|| top_btn(3));
         // prod134: icons only - one row of icon cells per axis (the hover names each one); the chosen cell is framed, a disabled axis (non-Claude) is dim and takes no click
-        let (th, _g) = (self.th, self.g); let (mw, cw, rh) = (262.0f32, 40.0f32, 34.0f32); let np = m.np; let cl = np.claude();
+        let (th, _g) = (self.th, self.g); let (mw, cw, rh) = (262.0f32, 40.0f32, 34.0f32); let np = &m.np; let cl = np.claude(); let ids = if np.agy() { agy_ids(&m.cfg) } else { Vec::new() };
         let ph = 12.0 + rh * 5.0 + 3.0 * 10.0 + 6.0;
         let x0 = dr.left.min(SIDEBAR_W - 8.0 - mw).max(8.0); let y0 = (if dr.top > h / 2.0 { dr.top - ph - 4.0 } else { dr.bottom + 4.0 }).min(h - ph - 8.0).max(BAR_H + 4.0); // above a door at the list foot, below one in the header
         let pr = rect(x0, y0, x0 + mw, y0 + ph); self.fill(pr, th.bg); self.dotrect(pr, th.text);
@@ -2097,7 +2105,32 @@ impl Frame<'_> {
         cell(self, gx, y, np.orch && cl, cl, Act::NewOrchTog, &|me, cx, cy, c| me.px_icon(&IC_ORCH, cx, cy, c)); y += rh + 10.0;
         for (k, o) in PERM_PICKS.iter().enumerate() { cell(self, gx + cw * k as f32, y, np.perm == k, true, Act::NewPerm(k), &|me, cx, cy, c| me.px_icon(Self::perm_icon(o), cx, cy, c)); } y += rh + 10.0;
         for (pos, k) in new_model_idx(&m.cfg).into_iter().enumerate() { let (_, ag, md) = NEW_MODELS[k]; cell(self, gx + cw * pos as f32, y, np.mk == k, true, Act::NewMk(k), &|me, cx, cy, c| me.px_icon(Self::model_icon(ag, md), cx, cy, c)); } y += rh + 10.0;
-        for k in 0..=EFFORT_PICKS.len() { cell(self, gx + cw * k as f32, y, np.eff == k, cl, Act::NewEff(k), &|me, cx, cy, c| if k == 0 { me.px_icon(&IC_RING, cx, cy, c) } else { me.effort5(cx, cy, k, c) }); } y += rh + 6.0;
+        // prod141: for Antigravity the bars are the depths the chosen model really has (the ring = an id without one); each cell stands for a whole listed id
+        let (base, level) = if np.agm.is_empty() { ("", 0) } else { workers::agy_split(&np.agm) };
+        for k in 0..=EFFORT_PICKS.len() {
+            let (on, en, act) = if np.agy() {
+                let id = workers::agy_at(&ids, base, k);
+                (level == k, if base.is_empty() { k == 0 } else { id.is_some() }, Act::NewAgy(id.unwrap_or("").to_string()))
+            } else { (np.eff == k, cl, Act::NewEff(k)) };
+            cell(self, gx + cw * k as f32, y, on, en, act, &|me, cx, cy, c| if k == 0 { me.px_icon(&IC_RING, cx, cy, c) } else { me.effort5(cx, cy, k, c) });
+        }
+        y += rh + 6.0;
+        if np.agy() && !ids.is_empty() { // prod141: one glyph cannot tell models apart - their names sit in a list beside the popup
+            let mut rows: Vec<(String, String, bool)> = vec![(String::new(), String::new(), np.agm.is_empty())]; // the first row is 既定: the ring glyph, no words
+            rows.extend(workers::agy_bases(&ids).into_iter().map(|b| (b.to_string(), workers::agy_choose(&ids, b, level).unwrap_or("").to_string(), b == base)));
+            let vis = agy_vis(h).min(rows.len()); let top = np.top.min(rows.len() - vis);
+            let lh = 12.0 + AGY_ROW * vis as f32;
+            let (lx, ly) = (x0 + mw + 6.0, y0.min(h - lh - 8.0).max(BAR_H + 4.0));
+            let lr = rect(lx, ly, lx + 270.0, ly + lh); self.fill(lr, th.bg); self.dotrect(lr, th.text);
+            for (i, (name, id, on)) in rows.into_iter().skip(top).take(vis).enumerate() {
+                let rr = rect(lx + 6.0, ly + 6.0 + AGY_ROW * i as f32, lx + 264.0, ly + 4.0 + AGY_ROW * (i + 1) as f32);
+                let c = if on { th.text } else { th.dim };
+                if id.is_empty() { self.px_icon(&IC_RING, rr.left + 16.0, (rr.top + rr.bottom) / 2.0, c); } else { self.line(&name, &_g.mono_s, rect(rr.left + 8.0, rr.top + 4.0, rr.right - 4.0, rr.bottom), c); }
+                if on { self.dotrect(rr, th.text); }
+                self.hits.push(Hit { r: rr, a: Act::NewAgy(id) });
+            }
+            self.hits.push(Hit { r: lr, a: Act::Nop });
+        }
         let gr = rect(x0 + mw - 12.0 - 56.0, y, x0 + mw - 12.0, y + rh - 4.0); self.button("作成", gr, th.acc, false, Act::NewGo);
         self.hits.push(Hit { r: pr, a: Act::Nop }); self.hits.push(Hit { r: rect(0.0, 0.0, w, h), a: Act::MenuClose });
     }
@@ -3382,10 +3415,11 @@ unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
         // new session: default folder + default template (3.7 / 3.23). The reply arrives as a "select" event.
         Act::New => req_bg_reply(json!({"cmd":"new"})),
         Act::NewOrch => req_bg_reply(json!({"cmd":"new","agent":"orchestrator"})), // prod120
-        Act::AgentMenu => { if !app.m.agent_menu { app.m.np = NewPick { perm: app.m.cfg["default_permission_mode"].as_str().and_then(|m| PERM_PICKS.iter().position(|p| *p == m)).unwrap_or(0), mk: new_model_idx(&app.m.cfg).first().copied().unwrap_or(0), ..Default::default() }; } app.m.agent_menu = !app.m.agent_menu; app.m.card_menu = None; app.m.menu = None; app.m.set = None; app.m.panel = false; app.m.dirty = true; }
+        Act::AgentMenu => { if !app.m.agent_menu { app.m.np = NewPick { perm: app.m.cfg["default_permission_mode"].as_str().and_then(|m| PERM_PICKS.iter().position(|p| *p == m)).unwrap_or(0), mk: new_model_idx(&app.m.cfg).first().copied().unwrap_or(0), ..Default::default() }; } app.m.agent_menu = !app.m.agent_menu; app.m.card_menu = None; app.m.menu = None; app.m.set = None; app.m.panel = false; app.m.dirty = true; if app.m.agent_menu { if workers::is_enabled(&app.m.cfg, Agent::Antigravity) && agy_ids(&app.m.cfg).is_empty() { req_bg(json!({"cmd":"workers_detect"})); } req_bg_reply(json!({"cmd":"config_get"})); } } // prod141: the agy list is found behind, after the first read
         // prod127: model / permission / 司令塔 / 慎重 are separate picks; the popup stays open while they are chosen and 作成 sends them all at once
-        Act::NewMk(i) => { app.m.np.mk = i; if !app.m.np.claude() { app.m.np.orch = false; app.m.np.eff = 0; } app.m.dirty = true; }
+        Act::NewMk(i) => { app.m.np.mk = i; if !app.m.np.claude() { app.m.np.orch = false; app.m.np.eff = 0; } if app.m.np.agy() { req_bg_reply(json!({"cmd":"config_get"})); } app.m.dirty = true; }
         Act::NewPerm(i) => { app.m.np.perm = i; app.m.dirty = true; }
+        Act::NewAgy(id) => { if app.m.np.agy() { app.m.np.agm = id; } app.m.dirty = true; }
         Act::NewOrchTog => { if app.m.np.claude() { app.m.np.orch = !app.m.np.orch; } app.m.dirty = true; }
         Act::NewEff(i) => { if app.m.np.claude() { app.m.np.eff = i.min(EFFORT_PICKS.len()); } app.m.dirty = true; }
         Act::NewGo => { app.m.agent_menu = false; app.m.dirty = true; req_bg_reply(app.m.np.request(&ui_token())) }
@@ -3701,6 +3735,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if GetKeyState(VK_CONTROL.0 as i32) < 0 { // prod71: Ctrl+wheel = the WHOLE UI's zoom - one notch per step (up = larger), clamped at both ends; consumed here so it never scrolls a pane
                 app.m.ui_zoom = zoom_step(app.m.ui_zoom, if d > 0.0 { 1 } else { -1 }); req_bg(json!({"cmd":"config_set","ui_zoom":app.m.ui_zoom})); let _ = InvalidateRect(Some(h), None, false); app.m.dirty = true; return LRESULT(0); } // prod71: saved like every other setting, and the whole window redraws scaled now
             let z = app.m.z(); let (ptx, pty, lw, lh) = (pt.x as f32 / z, pt.y as f32 / z, (rc.right - rc.left) as f32 / z, ((rc.bottom - rc.top).max(1)) as f32 / z); // pointer and panels measured in LOGICAL px (÷1.0 at 100% leaves every value identical)
+            if app.m.agent_menu && app.m.np.agy() { let max = (workers::agy_bases(&agy_ids(&app.m.cfg)).len() + 1).saturating_sub(agy_vis(lh)); app.m.np.top = ((app.m.np.top as f32 - d * 3.0).round().max(0.0) as usize).min(max); app.m.dirty = true; return LRESULT(0); } // prod141
             if app.m.set.is_some() { // prod139: over the settings panel the wheel scrolls its rows (a list beside it keeps the wheel when the pointer is over that list)
                 let (_, _, lx, _) = pick_layout(lw, app.m.picking(), true, side_w(&app.m));
                 if !app.m.picking() || ptx < lx { let max = settings_rows(&app.m).len().saturating_sub(settings_vis(&app.m, lh)); app.m.set_top = ((app.m.set_top as f32 - d * 2.0).round().max(0.0) as usize).min(max); app.m.dirty = true; return LRESULT(0); } }
@@ -4035,7 +4070,8 @@ unsafe fn png_mode(args: &[String]) {
     if args.iter().any(|a| a == "--fontpick") { m.fonts = list_fonts(&G::new().dw); m.fontpick = Some((args.iter().any(|a| a == "--mono"), 0)); } // prod32: the font picker open (evidence + hit test)
     if let Some(r) = get("--term-ratio").and_then(|s| s.parse::<f64>().ok()) { m.cfg["term_ratio"] = json!(r); } // prod51: the divider at another share (evidence + hit test)
     // prod127 / prod130: --np mk,perm,orch,effort presets the popup's picks (indexes into NEW_MODELS / PERM_PICKS; orch 0|1; effort 0 = default, 1..5 = low..max) so a test can click 作成 on any combination
-    if let Some(v) = args.iter().position(|a| a == "--np").and_then(|i| args.get(i + 1)) { let p: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect(); if p.len() == 4 { m.np = NewPick { mk: p[0].min(NEW_MODELS.len() - 1), perm: p[1].min(PERM_PICKS.len() - 1), orch: p[2] == 1, eff: p[3].min(EFFORT_PICKS.len()) }; } }
+    if let Some(v) = args.iter().position(|a| a == "--np").and_then(|i| args.get(i + 1)) { let p: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect(); if p.len() == 4 { m.np = NewPick { mk: p[0].min(NEW_MODELS.len() - 1), perm: p[1].min(PERM_PICKS.len() - 1), orch: p[2] == 1, eff: p[3].min(EFFORT_PICKS.len()), ..Default::default() }; } }
+    if let Some(v) = get("--np-agy") { m.np.agm = v.to_string(); } // prod141: the Antigravity id already chosen
     if args.iter().any(|a| a == "--agent-menu") { m.agent_menu = true; } // prod124 / prod127: the "＋ 選ぶ" popup open (evidence + hit test)
     if let Some(n) = get("--card-menu").and_then(|s| s.parse::<u32>().ok()) { m.card_menu = Some(n); } // prod45: the card menu open (evidence + hit test)
     // prod59 Board drivers: --board turns the mode on, --board-open SID opens that card's drawer (the BoardPick change), --board-wheel N is N wheel notches over the lanes, --board-scroll N is an absolute px offset
@@ -4839,6 +4875,18 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
         assert_eq!(new_model_idx(&m.cfg).len(), 4, "a lamp never changes what is defined");
         assert!(workers_value(&m.cfg).contains("Claude") && workers_value(&m.cfg).contains("Antigravity ⚠"));
     }
+    #[test] fn every_agy_id_can_be_picked_and_is_sent_as_it_is() { // prod141
+        let ids = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-hydrogen-low", "gemini-pro-orchestrator", "foo-x", "foo-x-max"];
+        let cfg = json!({"_detect": {"done": true, "agents": {"antigravity": {"found": true, "models": ids}}}});
+        let v = agy_ids(&cfg);
+        for id in ids {
+            let (base, level) = workers::agy_split(id);
+            assert!(workers::agy_bases(&v).contains(&base) && workers::agy_at(&v, base, level) == Some(id), "{id}: a name row and a depth cell lead to it");
+            assert_eq!(NewPick { mk: 4, agm: id.into(), ..Default::default() }.request("t")["model"], id);
+        }
+        assert!(NewPick { mk: 4, ..Default::default() }.request("t").get("model").is_none(), "nothing picked = no model: agy's own default");
+        assert!(NewPick { mk: 3, agm: "gemini-4-neon-high".into(), ..Default::default() }.request("t").get("model").is_none(), "Codex never gets an agy id");
+    }
     #[test] fn every_setting_is_reachable_and_the_keys_row_is_a_row() { // prod139
         let mut m = Model::new(); m.cfg = json!({"workers": {"enabled": ["claude", "opencode", "codex", "antigravity"]}, "summary_source": "local"});
         let mut ids = settings_rows(&m); ids.sort(); assert_eq!(ids, (0..29).filter(|i| *i != 25).collect::<Vec<usize>>(), "every id once (the Claude command row 25 is the Claude-source twin of the local URL + model rows 3 / 24)");
@@ -5117,11 +5165,11 @@ mod prod98_tests { // @ file / $ skill / / command lists: scan, filter, insert, 
         let mut m = pm(); typ(&mut m, "  $"); assert!(ed(&m).pick.is_some(), "leading spaces still count as the head (send trims them)");
     }
     #[test] fn new_popup_picks_become_one_independent_request() {
-        let p = NewPick { mk: 1, perm: 2, orch: true, eff: 4 }; let r = p.request("tok");
+        let p = NewPick { mk: 1, perm: 2, orch: true, eff: 4, ..Default::default() }; let r = p.request("tok");
         assert_eq!((r["agent"].as_str(), r["model"].as_str(), r["permission_mode"].as_str(), r["orch"].as_bool(), r["effort"].as_str(), r["ui_token"].as_str()), (Some("claude"), Some("opus"), Some("bypassPermissions"), Some(true), Some("xhigh"), Some("tok")));
         assert!(r.get("template").is_none(), "no template: the host starts from its default and applies the picks");
         // 司令塔 / 慎重 / a Claude model never ride along with another CLI, even if the switches were left on
-        let r = NewPick { mk: 2, perm: 1, orch: true, eff: 5 }.request("t"); assert_eq!((r["agent"].as_str(), r["orch"].as_bool(), r.get("effort").is_none(), r.get("model").is_none()), (Some("opencode"), Some(false), true, true));
+        let r = NewPick { mk: 2, perm: 1, orch: true, eff: 5, ..Default::default() }.request("t"); assert_eq!((r["agent"].as_str(), r["orch"].as_bool(), r.get("effort").is_none(), r.get("model").is_none()), (Some("opencode"), Some(false), true, true));
         assert_eq!(NewPick { mk: 0, ..Default::default() }.request("t")["effort"], "", "default effort is sent as empty so a template's own is dropped"); assert_eq!(NewPick { mk: 0, eff: 5, ..Default::default() }.request("t")["effort"], "max");
         assert_eq!(act_label(&Act::NewMk(3)), "new_mk 3");
     }

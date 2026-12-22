@@ -3,6 +3,8 @@
 #   scripts/package.sh [out-dir]      env: TARGET=<cargo target dir> (default target), SKIP_BUILD=1 to package what is already built
 cd "$(dirname "$0")/.." || exit 1
 T=${TARGET:-target}; OUT=${1:-dist/hachiware}
+# keep the builder's user folder out of the shipped exes (panic messages and the PDB path carry it)
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$(cygpath -w "$USERPROFILE")=~"$'\x1f'"-Clink-arg=/PDBALTPATH:%_PDB%"
 if [ -z "${SKIP_BUILD:-}" ]; then cargo build --release --target-dir "$T" || { echo "FAIL build"; exit 1; }; fi
 B=$T/release
 [ -f "$B/ghostty-vt.dll" ] || cp vendor/ghostty-vt/bin/ghostty-vt.dll "$B/" || { echo "FAIL no ghostty-vt.dll"; exit 1; }

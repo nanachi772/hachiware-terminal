@@ -279,7 +279,7 @@ fn orch_prompt(cfg: &Value) -> String { hachiware::orch::system_prompt(&hachiwar
 /// prod127: the three independent picks of a new session. agent = claude | opencode | codex | antigravity (model is the separate `model` pick, Claude only);
 /// orch = 司令塔 (Claude only); careful = 慎重 (effort medium, Claude only). None = leave what the template says.
 #[derive(Clone, Debug, Default)]
-struct Picks { agent: Option<String>, orch: Option<bool>, careful: Option<bool>, effort: Option<String> } // effort: Some("") = no --effort flag (Claude Code's own default), Some(level) = that level (prod130)
+struct Picks { agent: Option<String>, orch: Option<bool>, careful: Option<bool>, effort: Option<String>, model: Option<String> } // model: prod141, Antigravity only (Claude's goes its own way): Some(id) = that --model, Some("") = none // effort: Some("") = no --effort flag (Claude Code's own default), Some(level) = that level (prod130)
 /// A `new` request is "picks mode" when it carries `orch` / `careful`, or names an agent AND a template. Anything else is the older shape
 /// (template, or an agent that maps to its own template) and behaves exactly as before.
 fn picks_of(req: &Value) -> Result<Option<Picks>, String> {
@@ -287,11 +287,12 @@ fn picks_of(req: &Value) -> Result<Option<Picks>, String> {
     let (orch, careful) = (b("orch")?, b("careful")?);
     let effort = match &req["effort"] { Value::Null => None, Value::String(e) if e.is_empty() || EFFORTS.contains(&e.as_str()) => Some(e.clone()), _ => return Err(format!("invalid effort: {}", req["effort"])) };
     let agent = req["agent"].as_str().map(String::from);
-    if orch.is_none() && careful.is_none() && effort.is_none() && !(agent.is_some() && req["template"].is_string()) { return Ok(None); }
+    let model = match &req["model"] { Value::String(m) if agent.as_deref() == Some("antigravity") => { if !m.is_empty() && !(hachiware::workers::model_ok(m) && !m.starts_with('-')) { return Err(format!("invalid model: {m}")); } Some(m.clone()) } _ => None };
+    if orch.is_none() && careful.is_none() && effort.is_none() && model.is_none() && !(agent.is_some() && req["template"].is_string()) { return Ok(None); }
     if let Some(a) = &agent { if a != "orchestrator" && Agent::from_name(a).is_none() { return Err(format!("invalid agent: {a}")); } }
     let orch = if agent.as_deref() == Some("orchestrator") { Some(true) } else { orch };
     let agent = agent.map(|a| if a == "orchestrator" { "claude".to_string() } else { a });
-    Ok(Some(Picks { agent, orch, careful, effort }))
+    Ok(Some(Picks { agent, orch, careful, effort, model }))
 }
 fn tagent(t: &Value) -> Agent { t["agent"].as_str().and_then(Agent::from_name).unwrap_or(Agent::Claude) }
 /// prod127: `t` (the chosen template) with the picks applied. Switching the agent swaps the whole launch for that agent's own base (the first config
@@ -307,6 +308,10 @@ fn apply_picks(cfg: &Value, t: Value, p: &Picks) -> Result<Value, String> {
     if want != Agent::Claude {
         if p.orch == Some(true) { return Err("司令塔は Claude でだけ使えます".into()); }
         if p.careful == Some(true) || p.effort.as_deref().is_some_and(|e| !e.is_empty()) { return Err("エフォートは Claude でだけ使えます".into()); }
+        if let Some(m) = p.model.as_ref().filter(|_| want == Agent::Antigravity) { // prod141: the whole id, depth suffix included
+            let mut a: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+            strip_flag(&mut a, "--model"); if !m.is_empty() { a.push("--model".into()); a.push(m.clone()); } t["args"] = a.into();
+        }
         return Ok(t);
     }
     let mut args: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
@@ -330,7 +335,7 @@ fn apply_picks(cfg: &Value, t: Value, p: &Picks) -> Result<Value, String> {
 /// prod127: the 3 picks a template stands for, for the phone's preset buttons: agent, Claude model (sonnet / opus / other), permission, 司令塔, 慎重.
 fn template_pick(t: &Value, dm: &str) -> Value {
     let a = tagent(t); let args: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
-    json!({"agent": a.name(), "model": if a == Agent::Claude { arg_val(&args, "--model").unwrap_or_else(|| "sonnet".into()) } else { String::new() },
+    json!({"agent": a.name(), "model": if a == Agent::Claude { arg_val(&args, "--model").unwrap_or_else(|| "sonnet".into()) } else if a == Agent::Antigravity { arg_val(&args, "--model").unwrap_or_default() } else { String::new() },
         "permission_mode": t["permission_mode"].as_str().unwrap_or(dm), "orch": a == Agent::Claude && t["orchestrate"] == true, "careful": a == Agent::Claude && arg_val(&args, "--effort").as_deref() == Some("medium"), "effort": if a == Agent::Claude { arg_val(&args, "--effort").unwrap_or_default() } else { String::new() }})
 }
 fn agent_bin() -> String { proto::env("AGENT_BIN").unwrap_or_else(|| std::env::current_exe().map(|p| p.with_file_name("hachiware-agent.exe").to_string_lossy().to_string()).unwrap_or_else(|_| "hachiware-agent.exe".into())) }
@@ -724,7 +729,7 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
     let id = |k: &str| req[k].as_u64().unwrap_or(0) as u32;
     let t0 = std::time::Instant::now(); // a slow command here means the state lock or child I/O held things up; logged locally only
     let r: Result<Value, String> = (|| match cmd {
-        "new" => spawn_session(sh, req["name"].as_str().map(String::from), req["cwd"].as_str().map(String::from), req["template"].as_str().map(String::from).or_else(|| if picks_of(&req).ok().flatten().is_some() { None } else { template_for_agent(req["agent"].as_str()) }), req["permission_mode"].as_str().map(String::from), pick(&req, "model")?, pick(&req, "effort")?, None, false, from_ui(&req), picks_of(&req)?).map(|sid| json!({"sid":sid})),
+        "new" => spawn_session(sh, req["name"].as_str().map(String::from), req["cwd"].as_str().map(String::from), req["template"].as_str().map(String::from).or_else(|| if picks_of(&req).ok().flatten().is_some() { None } else { template_for_agent(req["agent"].as_str()) }), req["permission_mode"].as_str().map(String::from), if req["agent"] == "antigravity" { None } else { pick(&req, "model")? }, pick(&req, "effort")?, None, false, from_ui(&req), picks_of(&req)?).map(|sid| json!({"sid":sid})),
         "resume" => spawn_session(sh, None, None, None, None, None, None, Some(req["sid"].as_u64().ok_or("sid")? as u32), false, false, None).map(|sid| json!({"sid":sid})),
         "fork" => spawn_session(sh, None, None, None, None, None, None, Some(req["sid"].as_u64().ok_or("sid")? as u32), true, false, None).map(|sid| json!({"sid":sid})), // prod55: a new card that continues this session's conversation
         "list" => { let st = sh.lock().unwrap(); Ok(json!({"sessions": st.sessions.values().map(session_info).collect::<Vec<_>>()})) }
@@ -914,8 +919,10 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
             // prod124: the same for Codex and Antigravity
             for a in [Agent::OpenCode, Agent::Codex, Agent::Antigravity].into_iter().filter(|a| defd.contains(a)) { if !ts.iter().any(|t| t["agent"] == a.name()) { let b = agent_builtin(a); if !tl.iter().any(|t| t["name"] == b["name"]) { tl.push(json!({"name":b["name"],"perm_mode":dm,"set_mode":null,"cwd":null,"orch":false,"agent":a.name(),"builtin":true,"pick":template_pick(&b, dm)})); } } }
             // prod127: the three independent choices of the new-session form (the presets above only fill them in). model ids are the ones `new` accepts for Claude.
+            if DETECT.lock().unwrap().is_null() { detect_refresh(); }
+            let agy = detect_now()["agents"]["antigravity"]["models"].clone(); // prod141: its own key - `models` would make an older client drop the plain "Antigravity" choice
             Ok(json!({"templates": tl, "default_template": c["default_template"], "folders": remote_folders(sh, &c),
-                "agents": defd.iter().map(|a| if *a == Agent::Claude { json!({"id":"claude","label":"Claude","models":[{"id":"sonnet","label":"Sonnet"},{"id":"opus","label":"Opus"}]}) } else { json!({"id":a.name(),"label":hachiware::workers::label(*a)}) }).collect::<Vec<_>>(),
+                "agents": defd.iter().map(|a| if *a == Agent::Claude { json!({"id":"claude","label":"Claude","models":[{"id":"sonnet","label":"Sonnet"},{"id":"opus","label":"Opus"}]}) } else { if *a == Agent::Antigravity { json!({"id":a.name(),"label":hachiware::workers::label(*a),"variants":if agy.is_array() { agy.clone() } else { json!([]) }}) } else { json!({"id":a.name(),"label":hachiware::workers::label(*a)}) } }).collect::<Vec<_>>(),
                 "efforts": EFFORTS.iter().map(|e| json!({"id":e})).collect::<Vec<_>>(),
                 "perms": [{"id":"default","label":"毎回確認"},{"id":"acceptEdits","label":"編集は自動"},{"id":"bypassPermissions","label":"全部自動"}]})) }
         // prod109: launch-template management from the phone. The phone writes only name / permission_mode / cwd; a NEW template copies command, args and
@@ -940,9 +947,9 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
             };
             // prod127: a template is now (agent + model) + permission + 司令塔 + 慎重 + folder. Fields not sent leave the template as it is.
             if ["agent", "model", "orch", "careful", "effort"].iter().any(|k| !req[k].is_null()) {
-                let pk = picks_of(&json!({"agent": req["agent"], "orch": req["orch"], "careful": req["careful"], "effort": req["effort"], "template": ""}))?.unwrap_or_default();
+                let pk = picks_of(&json!({"agent": req["agent"], "orch": req["orch"], "careful": req["careful"], "effort": req["effort"], "model": req["model"], "template": ""}))?.unwrap_or_default();
                 t = apply_picks(&snap, t, &pk)?;
-                if let Some(m) = pick(&req, "model")?.filter(|_| tagent(&t) == Agent::Claude) { let mut a: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(); strip_flag(&mut a, "--model"); a.push("--model".into()); a.push(m); t["args"] = a.into(); }
+                if let Some(m) = if req["agent"] == "antigravity" { None } else { pick(&req, "model")? }.filter(|_| tagent(&t) == Agent::Claude) { let mut a: Vec<String> = t["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(); strip_flag(&mut a, "--model"); a.push("--model".into()); a.push(m); t["args"] = a.into(); }
             }
             t["name"] = name.clone().into();
             match pm { Some(m) => t["permission_mode"] = m.into(), None => { t.as_object_mut().map(|o| o.remove("permission_mode")); } }
@@ -1081,7 +1088,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn pk(agent: Option<&str>, orch: Option<bool>, careful: Option<bool>) -> Picks { Picks { agent: agent.map(String::from), orch, careful, effort: None } }
+    #[test]
+    fn agy_model_pick_reaches_the_args() { // prod141
+        let cfg = json!({"templates": []});
+        let std = json!({"name":"標準","command":"claude","args":["--model","sonnet"]});
+        for id in ["gemini-4-neon-xhigh", "gemini-pro-orchestrator"] {
+            let p = picks_of(&json!({"agent":"antigravity","model":id})).unwrap().unwrap();
+            let t = apply_picks(&cfg, std.clone(), &p).unwrap(); assert_eq!(t["args"], json!(["--model", id]));
+        }
+        let mine = json!({"name":"a","agent":"antigravity","args":["--model","old-one"]});
+        let keep = apply_picks(&cfg, mine.clone(), &picks_of(&json!({"agent":"antigravity","orch":false})).unwrap().unwrap()).unwrap(); assert_eq!(keep["args"], mine["args"], "nothing picked = the template's own");
+        let none = apply_picks(&cfg, mine, &picks_of(&json!({"agent":"antigravity","model":""})).unwrap().unwrap()).unwrap(); assert_eq!(none["args"], json!([]));
+        assert!(picks_of(&json!({"agent":"antigravity","model":"-x"})).is_err() && picks_of(&json!({"agent":"antigravity","model":"a b"})).is_err());
+        assert!(pick(&json!({"model":"gemini-4-neon-high"}), "model").is_err(), "Claude still takes only its own names");
+        assert!(picks_of(&json!({"agent":"codex","model":"gemini-4-neon-high","orch":false})).unwrap().unwrap().model.is_none());
+    }
+    fn pk(agent: Option<&str>, orch: Option<bool>, careful: Option<bool>) -> Picks { Picks { model: None, agent: agent.map(String::from), orch, careful, effort: None } }
     fn args(t: &Value) -> Vec<String> { t["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect() }
     #[test] fn picks_mode_only_when_the_new_fields_are_used() {
         assert!(picks_of(&json!({"cmd":"new","template":"標準","permission_mode":"default"})).unwrap().is_none(), "the older shape is untouched");

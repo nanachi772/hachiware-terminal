@@ -64,6 +64,19 @@ E=$R/evidence; mkdir -p "$E"
 "$T/hachiware.exe" --png "$E/ui-p124-menu.png" --agent-menu >/dev/null 2>&1
 "$T/hachiware.exe" --png "$E/ui-p124-codex.png" --sid 1 >/dev/null 2>&1; "$T/hachiware.exe" --png "$E/ui-p124-antigravity.png" --sid 4 >/dev/null 2>&1
 ls -l "$E"/ui-p124-*.png
+# prod141: every id `agy models` lists reaches agy as --model, unchanged; nothing picked = no --model.
+rm -f "$R/data-test-agent124/auth-on" # signed in again
+sleep 1
+# the list is read behind, and a signed-out read is kept: ask for a fresh look (as the settings screen does), then until it is there
+$C req '{"cmd":"workers_detect"}' >/dev/null
+for i in $(seq 1 90); do [ $((i % 15)) = 0 ] && $C req '{"cmd":"workers_detect"}' >/dev/null; CH=$($C req '{"cmd":"remote_choices"}'); echo "$CH" | grep -aq gemini-4-neon-high && break; sleep 1; done
+chk agy-none-picked-no-model "$(cat data-test-agent124/ag1.txt)" 'model=none'
+IDS="gemini-4-neon-high gemini-4-neon-xhigh gemini-4-carbon-medium gemini-4-hydrogen-low gemini-pro-orchestrator gemini-pro-orchestrator-neon claude-sonnet-5-5-high"
+for id in $IDS; do
+  chk "agy-offered-$id" "$CH" "\"$id\""
+  SID=$($C req "{\"cmd\":\"new\",\"agent\":\"antigravity\",\"model\":\"$id\",\"orch\":false,\"name\":\"m\"}" | grep -ao '"sid":[0-9]*' | cut -d: -f2)
+  snd "$SID" "pick $id"; wait_turns "$SID" 1 20; chk "agy-model-$id" "$(dump | grep -a "agy says: pick $id " )" "model=$id\]"
+done
 $C req '{"cmd":"shutdown"}' >/dev/null; sleep 0.5; kill $HP 2>/dev/null
 rm -rf "$W"
 echo "host log:"; cat data-test-agent124/host.log; exit $fail

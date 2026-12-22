@@ -360,26 +360,35 @@ const pmLabel = { default: "毎回確認", acceptEdits: "編集は自動", plan:
 const EFF = ["", "low", "medium", "high", "xhigh", "max"]; // "" = Claude Code's own default; the other five are what `claude --effort` takes
 // a model the list does not offer (a template's own haiku / full id) is added as an extra option, like "plan" in the permission group, so it shows and survives a re-save
 const mkOpts = (ch, cur) => { const o = ch.agents.flatMap((a) => a.models ? a.models.map((m) => [a.id + ":" + m.id, a.label + " " + m.label]) : [[a.id, a.label]]); if (cur && !o.some(([v]) => v === cur)) o.push([cur, "Claude " + cur.slice(cur.indexOf(":") + 1)]); return o; };
-const pickOf = (p) => ({ mk: p.agent === "claude" ? "claude:" + (p.model || "sonnet") : p.agent, perm: p.permission_mode, orch: !!p.orch, eff: p.effort || (p.careful ? "medium" : "") });
-const pickBody = (k) => { const i = k.mk.indexOf(":"), agent = i < 0 ? k.mk : k.mk.slice(0, i), model = i < 0 ? "" : k.mk.slice(i + 1); const cl = agent === "claude"; const b = { agent, orch: cl && k.orch }; if (cl) b.effort = k.eff; if (cl && (model === "sonnet" || model === "opus")) b.model = model; return b; }; // a template's own other model (haiku, a full id) is shown but never re-sent: the host leaves it as it is
-function pickTags(p) { const k = pickOf(p), l = []; const [a, m] = k.mk.split(":"); l.push([mkIc(k.mk), m ? "Claude " + m[0].toUpperCase() + m.slice(1) : ({ opencode: "OpenCode", codex: "Codex", antigravity: "Antigravity" })[a] || a]); l.push([permIc(p.permission_mode), pmLabel[p.permission_mode] || p.permission_mode]); if (p.orch) l.push([IC.orch, "司令塔"]); if (k.eff) l.push([effIc(k.eff, 1), "effort " + k.eff]); return l.map(([g, x]) => el("span", { class: "tag", title: x, role: "img", "aria-label": x }, pxIcon(g))); }
+const AGY_RE = /^(.*)-(low|medium|high|xhigh|max)$/; // prod141: grouping only - the whole id is what is sent
+const agySplit = (id) => { const m = AGY_RE.exec(id); return m ? [m[1], m[2]] : [id, ""]; };
+const pickOf = (p) => ({ agm: p.agent === "antigravity" ? p.model || "" : "", mk: p.agent === "claude" ? "claude:" + (p.model || "sonnet") : p.agent, perm: p.permission_mode, orch: !!p.orch, eff: p.effort || (p.careful ? "medium" : "") });
+const pickBody = (k) => { const i = k.mk.indexOf(":"), agent = i < 0 ? k.mk : k.mk.slice(0, i), model = i < 0 ? "" : k.mk.slice(i + 1); const cl = agent === "claude"; const b = { agent, orch: cl && k.orch }; if (cl) b.effort = k.eff; if (cl && (model === "sonnet" || model === "opus")) b.model = model; if (agent === "antigravity") b.model = k.agm; return b; }; // a template's own other model (haiku, a full id) is shown but never re-sent: the host leaves it as it is
+function pickTags(p) { const k = pickOf(p), l = []; const [a, m] = k.mk.split(":"); l.push([mkIc(k.mk), (m ? "Claude " + m[0].toUpperCase() + m.slice(1) : ({ opencode: "OpenCode", codex: "Codex", antigravity: "Antigravity" })[a] || a) + (k.agm ? " " + k.agm : "")]); l.push([permIc(p.permission_mode), pmLabel[p.permission_mode] || p.permission_mode]); if (p.orch) l.push([IC.orch, "司令塔"]); if (k.eff) l.push([effIc(k.eff, 1), "effort " + k.eff]); return l.map(([g, x]) => el("span", { class: "tag", title: x, role: "img", "aria-label": x }, pxIcon(g))); }
 // one axis = one label + one radio group (buttons, so the dot theme applies); the group carries the id, each option its value in data-v
 // a pick repaints its own group at once; only a pick that changes other groups (model, preset) redraws the form, keeping the scroll position
 const redrawKeep = () => { const m = document.querySelector("main"), t = m ? m.scrollTop : 0; render(true); const n = document.querySelector("main"); if (n) n.scrollTop = t; };
 function choice(id, label, opts, val, onpick, o = {}) {
   const g = el("div", { id, class: "grp" + (o.col ? " col" : ""), role: "radiogroup", "aria-label": label });
-  opts.forEach(([v, l, ic]) => { const b = el("button", { type: "button", class: "opt" + (ic ? " ic" : "") + (v === val ? " on" : ""), role: "radio", "aria-checked": v === val ? "true" : "false", "data-v": v, onclick: () => { g.querySelectorAll(".opt").forEach((x) => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-checked", on ? "true" : "false"); }); onpick(v); } }, ic ? pxIcon(ic) : l); if (ic) { b.setAttribute("aria-label", l); b.title = l; hold(b, l); } if (o.off) b.disabled = true; g.append(b); });
+  opts.forEach(([v, l, ic, off]) => { const b = el("button", { type: "button", class: "opt" + (ic ? " ic" : "") + (v === val ? " on" : ""), role: "radio", "aria-checked": v === val ? "true" : "false", "data-v": v, onclick: () => { g.querySelectorAll(".opt").forEach((x) => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-checked", on ? "true" : "false"); }); onpick(v); } }, ic ? pxIcon(ic) : l); if (ic) { b.setAttribute("aria-label", l); b.title = l; hold(b, l); } if (o.off || off) b.disabled = true; g.append(b); });
   return [el("div", { class: "gl" }, label, o.hint ? el("i", {}, "　" + o.hint) : null), g];
 }
 function pickControls(ch, k, redraw, emptyPerm) {
   const cl = k.mk.split(":")[0] === "claude", hint = cl ? "" : "Claudeのみ";
   const perms = [...(emptyPerm ? [["", "指定なし（既定に従う）"]] : []), ["default", "毎回確認"], ["acceptEdits", "編集は自動"], ...(k.perm === "plan" ? [["plan", "計画のみ"]] : []), ["bypassPermissions", "全部自動 ⚠"]].map(([v, l]) => [v, l, permIc(v)]);
   const effs = (ch.efforts ? ["", ...ch.efforts.map((e) => e.id)] : EFF).map((e, i) => [e, e || "既定", effIc(e, i)]);
+  // prod141: Antigravity = a model (from `agy models`) and a depth it has; together they are one listed id in k.agm
+  const agy = k.mk === "antigravity", ids = ((ch.agents.find((a) => a.id === "antigravity") || {}).variants || []).slice();
+  if (agy && k.agm && !ids.includes(k.agm)) ids.push(k.agm);
+  const [base, lv] = agy && k.agm ? agySplit(k.agm) : ["", ""], at = (b, l) => ids.find((i) => { const s = agySplit(i); return s[0] === b && s[1] === l; });
+  const agyModels = agy ? choice("nf-agy", "Antigravity のモデル", [["", "既定（指定しない）"], ...[...new Set(ids.map((i) => agySplit(i)[0]))].map((b) => [b, b])], base, (b) => { k.agm = b ? [agySplit(k.agm)[1], "", "medium", ...EFF].map((l) => at(b, l)).find(Boolean) : ""; redraw(); }, { col: true, hint: ids.length ? "" : "一覧なし" }) : [];
   return [
     ...choice("nf-orch", "司令塔", [["0", "通常", IC.one], ["1", "司令塔（作業ごとに振り分ける）", IC.orch]], k.orch ? "1" : "0", (v) => { k.orch = v === "1"; }, { off: !cl, hint }),
     ...choice("nf-perm", "自動設定（権限）", perms, k.perm, (v) => { k.perm = v; }),
     ...choice("nf-model", "モデル", mkOpts(ch, k.mk).map(([v, l]) => [v, l, mkIc(v)]), k.mk, (v) => { k.mk = v; if (v.split(":")[0] !== "claude") { k.orch = false; k.eff = ""; } redraw(); }),
-    ...choice("nf-eff", "エフォート", effs, k.eff, (v) => { k.eff = v; }, { off: !cl, hint: cl ? "既定 = 指定しない" : hint }),
+    ...agyModels,
+    ...(agy ? choice("nf-eff", "エフォート", effs.map(([v, l, ic]) => [v, l, ic, base ? !at(base, v) : v !== ""]), lv, (v) => { k.agm = base ? at(base, v) : ""; }, { hint: base ? "" : "モデルを選ぶと指定できます" })
+      : choice("nf-eff", "エフォート", effs, k.eff, (v) => { k.eff = v; }, { off: !cl, hint: cl ? "既定 = 指定しない" : hint })),
   ];
 }
 function loadTp() { tp = { ch: null, f: null }; const mine = tp; api("GET", "/api/choices").then((r) => { if (tp !== mine) return; if (!r.ok) { toast(r.j.error || "読み込めませんでした"); return; } tp.ch = r.j; if (/^tpl/.test(String(S.view))) render(true); }); }

@@ -50,6 +50,31 @@ fn run_limited(bin: &str, args: &[&str], limit: Duration) -> Result<String, &'st
 /// Pure: `opencode models` prints one `provider/model` per line.
 pub fn parse_models(out: &str) -> Vec<String> { out.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && model_ok(l)).take(300).map(String::from).collect() }
 
+/// prod141: `agy models` prints `id label` per line (signed out: an error on stderr, exit 1). Only an id-shaped first word counts, so headings,
+/// notices and URLs never become a model. Every id is kept as it is - it is what `--model` gets.
+pub fn parse_agy_models(out: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for id in out.lines().filter_map(|l| l.split_whitespace().next()) {
+        let shaped = id.starts_with(|c: char| c.is_ascii_lowercase()) && id.contains('-') && !id.ends_with(['.', '-']) && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+        if shaped && model_ok(id) && v.len() < 300 && !v.iter().any(|x| x == id) { v.push(id.to_string()); }
+    }
+    v
+}
+/// The depth suffixes of an agy model id; level 0 = no suffix, 1.. = AGY_LEVELS[level - 1].
+pub const AGY_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// (base, level) of an id - for grouping on screen only; a launch always uses the whole id.
+pub fn agy_split(id: &str) -> (&str, usize) {
+    if let Some((b, s)) = id.rsplit_once('-') { if let Some(i) = AGY_LEVELS.iter().position(|l| *l == s) { return (b, i + 1); } }
+    (id, 0)
+}
+pub fn agy_bases(ids: &[String]) -> Vec<&str> { let mut v: Vec<&str> = vec![]; for id in ids { let b = agy_split(id).0; if !v.contains(&b) { v.push(b); } } v }
+/// The listed id for this model at this depth, if the list has that combination.
+pub fn agy_at<'a>(ids: &'a [String], base: &str, level: usize) -> Option<&'a str> { ids.iter().find(|i| agy_split(i) == (base, level)).map(|s| s.as_str()) }
+/// What choosing a model selects: the depth already chosen if it has it, else no suffix, else medium, else its first one.
+pub fn agy_choose<'a>(ids: &'a [String], base: &str, level: usize) -> Option<&'a str> {
+    [level, 0, 2].into_iter().chain(1..=AGY_LEVELS.len()).find_map(|l| agy_at(ids, base, l))
+}
+
 /// What this PC has right now: per agent {found, models}. Slow (spawns each CLI) - the host runs it on a thread and caches the result.
 pub fn detect_all() -> Value {
     let mut o = serde_json::Map::new();
@@ -57,6 +82,8 @@ pub fn detect_all() -> Value {
         let bin = bin_of(a);
         let (found, models) = if a == Agent::OpenCode { // `models` doubles as the presence check and the pick list
             match run_limited(&bin, &["models"], Duration::from_secs(25)) { Ok(s) => (true, parse_models(&s)), Err("none") => (false, vec![]), Err(_) => (true, vec![]) }
+        } else if a == Agent::Antigravity { // prod141: signed out / failed / slow = installed, no list
+            match run_limited(&bin, &["models"], Duration::from_secs(10)) { Ok(s) => (true, parse_agy_models(&s)), Err("none") => (false, vec![]), Err(_) => (true, vec![]) }
         } else { match run_limited(&bin, &["--version"], Duration::from_secs(10)) { Err("none") => (false, vec![]), _ => (true, vec![]) } };
         o.insert(a.name().into(), json!({"found": found, "models": models}));
     }
@@ -81,6 +108,16 @@ mod tests {
         assert_eq!(model_for(&json!({"workers":{"models":{"claude":"opus"}}}), Agent::Claude), "");
         assert!(model_ok("opencode/deepseek-v4.1-flash-free#hi") && !model_ok("a b") && !model_ok("x;y") && !model_ok(&"a".repeat(121)));
         assert_eq!(parse_models("opencode/a\n\n bad one \nopencode/b\r\n"), ["opencode/a", "opencode/b"]);
+    }
+    #[test]
+    fn agy_list_and_combinations() { // prod141
+        let ids = parse_agy_models("Fetching available models...\nAvailable models:\n\ngemini-4-neon-high Gemini 4 Neon (High)\r\ngemini-4-neon-xhigh  Neon XHigh\ngemini-4-carbon-medium Carbon\ngemini-pro-orchestrator Orchestrator\ngemini-pro-orchestrator-neon Orchestrator Neon\nfoo-x plain\nfoo-x-high deep\nhttps://example.com/sign-in\n{\"a-b\":1}\ngemini-4-neon-high again\n");
+        assert_eq!(ids, ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-medium", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "foo-x", "foo-x-high"]);
+        assert!(parse_agy_models("Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\n").is_empty());
+        for id in &ids { let (b, l) = agy_split(id); assert!(agy_bases(&ids).contains(&b)); assert_eq!(agy_at(&ids, b, l), Some(id.as_str()), "every listed id is one (model, depth) on screen"); }
+        assert_eq!(agy_choose(&ids, "gemini-4-neon", 0), Some("gemini-4-neon-high"));
+        assert_eq!(agy_choose(&ids, "gemini-4-neon", 4), Some("gemini-4-neon-xhigh"));
+        assert_eq!((agy_choose(&ids, "foo-x", 0), agy_choose(&ids, "foo-x", 3), agy_choose(&ids, "gemini-4-carbon", 3)), (Some("foo-x"), Some("foo-x-high"), Some("gemini-4-carbon-medium")));
     }
     #[test]
     fn a_missing_program_is_reported_not_hidden() {

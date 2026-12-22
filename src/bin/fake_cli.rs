@@ -21,6 +21,11 @@ fn main() {
         say(serde_json::json!({"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":9,"reasoning_output_tokens":3}}));
         return;
     }
+    if a.first().map(|s| s.as_str()) == Some("models") { // prod141
+        if std::env::var("FAKE_AGY_AUTH_FILE").is_ok_and(|f| std::path::Path::new(&f).exists()) { eprintln!("Error: Please sign in to view available models. Launch the CLI without arguments to sign in."); std::process::exit(1); }
+        println!("Available models:\ngemini-4-neon-high Gemini 4 Neon (High)\ngemini-4-neon-xhigh Gemini 4 Neon (Extra high)\ngemini-4-carbon-medium Gemini 4 Carbon\ngemini-4-hydrogen-low Gemini 4 Hydrogen\ngemini-pro-orchestrator Orchestrator\ngemini-pro-orchestrator-neon Orchestrator (Neon)\nclaude-sonnet-5-5-high Claude Sonnet 5.5");
+        return;
+    }
     let conv = after("--conversation").unwrap_or_else(|| "fake-conv-1".into());
     if let Ok(f) = std::env::var("FAKE_AGY_AUTH_FILE") { if std::path::Path::new(&f).exists() {
         eprintln!("Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/fake\nWaiting for authentication (timeout 60s)...");
@@ -34,7 +39,7 @@ fn main() {
     if p.contains("FAIL") { say(serde_json::json!({"event":"result","result":{"conversation_id":conv,"status":"ERROR","response":"","error":"fake agy failure"}})); std::process::exit(1); }
     say(serde_json::json!({"event":"step_update","step_update":{"conversation_id":conv,"step_index":0,"state":"DONE","step_type":"user_input"}}));
     say(serde_json::json!({"event":"step_update","step_update":{"conversation_id":conv,"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"},"output":"hi\r\n"}}}));
-    let text = format!("agy says: {} [mode={mode}] [conversation={conv}]", p.trim());
+    let text = format!("agy says: {} [mode={mode}] [conversation={conv}] [model={}]", p.trim(), after("--model").unwrap_or_else(|| "none".into()));
     let (x, y) = text.split_at(5);
     say(serde_json::json!({"event":"step_update","step_update":{"conversation_id":conv,"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":x}}));
     say(serde_json::json!({"event":"step_update","step_update":{"conversation_id":conv,"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":y}}));

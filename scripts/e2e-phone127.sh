@@ -4,6 +4,7 @@
 cd "$(dirname "$0")/.." || exit 1
 R=$(pwd -W); . "$R/scripts/e2e-bin.sh"; use_bins
 export HACHIWARE_CTL_FULL=1 HACHIWARE_HOME="$R/data-test-ph127" HACHIWARE_PIPE=hachiware-test-ph127 HACHIWARE_REMOTE_BIND=127.0.0.1
+export HACHIWARE_AGY="$T/fake-cli.exe"
 export HACHIWARE_TRIGGER_HOME="$R/data-test-ph127/home" HACHIWARE_CLAUDE_DIR="$R/data-test-ph127/claude"
 PORT=47672; B=http://127.0.0.1:$PORT
 W="$(cd "${TMPDIR:-/tmp}" && pwd -W)/hachiware-e2e-ph127-work"; rm -rf data-test-ph127 "$W"; mkdir -p data-test-ph127/claude/projects data-test-ph127/home "$W"
@@ -21,6 +22,7 @@ $C req "{\"cmd\":\"remote_set\",\"enabled\":true,\"port\":$PORT}" >/dev/null
 TOK=$($C pair | grep -o '#p=[0-9a-f]*' | head -1 | cut -c4-); PR=$(curl -s --max-time 5 -X POST -H 'X-HW: 1' -d "{\"token\":\"$TOK\",\"name\":\"e2e phone\"}" $B/api/pair)
 KEY=$(echo "$PR" | sed 's/.*"key":"\([0-9a-f]*\)".*/\1/')
 mkdir -p "$R/evidence"
+$C req '{"cmd":"config_get"}' >/dev/null; sleep 6 # prod141: let the background detection read the model list
 OUT=$(node scripts/phone-check-127.js "$B" "$KEY" "$R/evidence" 2>&1); echo "$OUT" > data-test-ph127/check.json
 chk form-opened "$OUT" '"formOpened": true'
 chk no-horizontal-scroll "$OUT" '"noHorizontalScroll": true'
@@ -40,5 +42,9 @@ chk effort-offers-default-plus-five "$J" '"efforts":\["既定","low","medium","h
 chk no-native-select "$OUT" '"noNativeSelect": true'; chk no-mixed-axes "$OUT" '"noMixedAxes": true'; chk tap-targets-44 "$OUT" '"optTapTargets": true'
 chk web-desktop-same-order "$J" '"desktopGroupOrder":\["nf-tpl","nf-orch","nf-perm","nf-model","nf-eff","nf-cwd"\]'; chk web-desktop-no-overflow "$OUT" '"desktopNoOverflow": true'
 chk template-form-has-unset-permission "$OUT" '指定なし'
+chk agy-models-listed "$J" '"agyModels":\["既定（指定しない）","gemini-4-neon","gemini-4-carbon"'
+chk agy-no-depth-before-model "$OUT" '"agyNoDepthWithoutModel": true'; chk agy-depths-of-model "$J" '"agyDepths":\["high","xhigh"\]'
+chk agy-order-same "$J" '"agyOrder":\["nf-tpl","nf-orch","nf-perm","nf-model","nf-agy","nf-eff","nf-cwd"\]'; chk agy-no-horizontal-scroll "$OUT" '"agyNoHorizontalScroll": true'
+chk agy-session-model "$J" '"agySession":\["antigravity","gemini-4-neon-xhigh"\]'; chk agy-template-keeps-model "$OUT" '"agyTemplate": "gemini-pro-orchestrator"'
 $C req '{"cmd":"shutdown"}' >/dev/null; sleep 1; kill $HP 2>/dev/null
 echo "$([ $fail -eq 0 ] && echo ALL PASS || echo SOME FAILED) (phone 127)"; exit $fail
