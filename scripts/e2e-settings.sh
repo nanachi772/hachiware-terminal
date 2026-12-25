@@ -27,6 +27,9 @@ chk bad-default-tpl-refused "$($C req '{"cmd":"config_set","default_template":"n
 $C req '{"cmd":"config_set","default_model":"","default_effort":"","summary_claude_cmd":"","usage_anchor_5h":"","default_template":""}' >/dev/null
 J=$(cfg); chk empty-resets "$(echo "$J" | grep -ac 'default_model\|default_effort\|summary_claude_cmd\|usage_anchor_5h\|"default_template"')" '^0$'
 $UI --png "$E/ui-p139-tpl-builtin.png" --settings --tpl 3 >/dev/null 2>&1
+# prod142: the accent-coloured window border is on by default (no key) and both choices round-trip
+$C req '{"cmd":"config_set","accent_border":false}' >/dev/null; chk accent-border-off "$(cfg)" '"accent_border": *false'
+$C req '{"cmd":"config_set","accent_border":true}' >/dev/null; chk accent-border-on "$(cfg)" '"accent_border": *true'
 # 2. host: the template editor commands (only the UI token may send bypassPermissions; command/args never come from the phone)
 chk tpl-add "$($C req '{"cmd":"launch_tpl_save","template":{"name":"新規","command":"claude","args":["--model","haiku"]}}')" '"ok": *true'
 chk tpl-dup-name "$($C req '{"cmd":"launch_tpl_save","template":{"name":"新規","command":"claude"}}')" '"ok": *false'

@@ -846,6 +846,7 @@ fn handle(sh: &Shared, mut f: std::fs::File) {
                 if f.chars().count() > 100 || f.chars().any(|ch| ch.is_control()) { return Err(format!("invalid {k}")); }
                 if f.is_empty() { if let Some(o) = c.as_object_mut() { o.remove(k); } } else { c[k] = f.into(); } } }
             if let Some(b) = req["board_outside_close"].as_bool() { c["board_outside_close"] = b.into(); } // prod59: Board drawer closes on a click outside it (default off)
+            if let Some(b) = req["accent_border"].as_bool() { c["accent_border"] = b.into(); } // prod142: accent-coloured window border while active (default on)
             if let Some(v) = req["voice_model"].as_str() { if !matches!(v, "light" | "high") { return Err(format!("invalid voice_model: {v}")); } c["voice_model"] = v.into(); } // prod80: 音声入力の認識モデル（軽量 = SenseVoice、高精度 = Whisper）
             if let Some(v) = req["summary_source"].as_str() { if !matches!(v, "claude" | "local") { return Err(format!("invalid summary_source: {v}")); } c["summary_source"] = v.into(); } // prod22
             if let Some(d) = req["default_cwd"].as_str() { if !std::path::Path::new(d).is_dir() { return Err(format!("cwd not found: {d}")); } }

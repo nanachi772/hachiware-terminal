@@ -21,6 +21,8 @@ use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::System::Registry::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -131,8 +133,8 @@ impl Model { fn picking(&self) -> bool { self.fontpick.is_some() || self.optpick
 /// prod69: the settings panel and its choice list sit side by side. (settings x0, settings width, list x0, list width); alone, the list is centred
 /// prod70: the local LLM URL row is shown only while the summary source is local, directly under that source row
 fn settings_rows(m: &Model) -> Vec<usize> {
-    // prod139: grouped - how it looks (0 2 9 6 7 8, 17 = キー割り当て), new sessions (4 1 18 21 19 20), titles/summaries (5, then the local URL + model or the Claude command), voice (10), phone link (22 11 23), 子ワーカー (12..16), usage anchors (26 27). Ids never change (tests and the opt lists key on them).
-    let mut v = vec![0usize, 2, 9, 6, 7, 8, 17, 4, 1, 18, 21, 19, 20, 5];
+    // prod139: grouped - how it looks (0 2 9 29 6 7 8, 17 = キー割り当て), new sessions (4 1 18 21 19 20), titles/summaries (5, then the local URL + model or the Claude command), voice (10), phone link (22 11 23), 子ワーカー (12..16), usage anchors (26 27). Ids never change (tests and the opt lists key on them).
+    let mut v = vec![0usize, 2, 9, 29, 6, 7, 8, 17, 4, 1, 18, 21, 19, 20, 5];
     if m.cfg["summary_source"].as_str() == Some("local") { v.extend_from_slice(&[3, 24]); } else { v.push(25); }
     v.extend_from_slice(&[10, 22, 28, 11, 23]);
     // prod138: 子ワーカー - which CLIs this PC has (row 12), the model of each defined CLI (13 OpenCode / 14 Codex / 15 Antigravity; default = the CLI's own setting), the user's routing text (16)
@@ -1504,6 +1506,17 @@ impl Frame<'_> {
             self.hits.push(Hit { r, a: Act::ArchPick(i) }); y += ARCH_ROW;
         }
     }
+    /// prod142: the accent line round the window, 2 DIP whatever the UI zoom. The outer side is the square target and
+    /// the inner side is rounded, so it stays unbroken whether DWM rounds the window's corners or not (maximized: square).
+    unsafe fn edge(&self, c: u32) {
+        const W: f32 = 2.0; const CORNER: f32 = 8.0; // Windows 11's window corner radius
+        self.rt.SetTransform(&zoom_mtx(1.0));
+        let s = self.rt.GetSize(); let rad = if self.chrome.zoomed { 0.0 } else { CORNER - W };
+        let d2d = &self.g.d2d;
+        let (Ok(outer), Ok(inner)) = (d2d.CreateRectangleGeometry(&rect(0.0, 0.0, s.width, s.height)), d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: rect(W, W, s.width - W, s.height - W), radiusX: rad, radiusY: rad })) else { return };
+        let parts = [outer.cast::<ID2D1Geometry>().ok(), inner.cast::<ID2D1Geometry>().ok()];
+        if let Ok(ring) = d2d.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &parts) { self.br.SetColor(&rgb(c)); self.rt.FillGeometry(&ring, &self.br, None); }
+    }
     unsafe fn draw_chrome(&mut self, w: f32) {
         let th = self.th; let g = self.g; let ch = self.chrome; let wd = match th.look { Look::Brutal => 2.0, Look::Frame => 1.6, Look::Soft => 1.2, _ => 1.3 };
         self.fill(rect(0.0, 0.0, w, BAR_H), th.side); // one tone with the sidebar/pane columns below: the frame reads as continuous
@@ -1840,7 +1853,7 @@ impl Frame<'_> {
         let local_src = c["summary_source"].as_str() == Some("local");
         let fam = |k: &str, d: &str, ev: &str| -> String { if proto::env(ev).is_some() { format!("{}（環境変数で上書き中）", proto::env(ev).unwrap_or_default()) } else { let n = c[k].as_str().unwrap_or(""); if n.is_empty() { format!("{d}（既定）") } else { n.to_string() } } };
         let vis = settings_vis(m, h); let top = m.set_top.min(n - vis);
-        let vals: [(&str, String); 29] = [
+        let vals: [(&str, String); 30] = [
             ("テーマ", th.name.to_string()),
             ("権限モード（新規セッションの初期値）", perm_label(perm).to_string()),
             ("アニメーション", scene_label(m.scene).to_string()),
@@ -1869,6 +1882,7 @@ impl Frame<'_> {
             ("使用量ゲージ: 5時間枠の起点（空なら既定）", opt_text(c["usage_anchor_5h"].as_str().unwrap_or(""), "（既定）")),
             ("使用量ゲージ: 週枠の起点（空なら既定）", opt_text(c["usage_anchor_week"].as_str().unwrap_or(""), "（既定）")),
             ("スマホ連携のポート（変えるとサーバーが入れ替わり、QR は作り直し）", match c["remote"]["port"].as_u64() { Some(p) => p.to_string(), None => format!("{}（既定）", hachiware::remote::DEFAULT_PORT) }),
+            ("使用中のウィンドウの縁を Windows のアクセントカラーにする", if border_setting(c) { "オン（既定）".to_string() } else { "オフ".to_string() }), // prod142
         ];
         for (slot, &i) in rows.iter().skip(top).take(vis).enumerate() {
             let (lab, val) = &vals[i];
@@ -2846,7 +2860,9 @@ impl Frame<'_> {
 // ------------------------------------------------------------------ app (window mode)
 struct App { theme: Theme, theme_idx: usize, g: G, m: Model, rt: Option<ID2D1HwndRenderTarget>, hits: Vec<Hit>, ime: (i32, i32), hi_surrogate: u16, sent_sizes: BTreeMap<u32, (u16, u16)>,
     hover: Option<u32>, pressed: Option<u32>, tme_armed: bool,
-    rail: Option<Rail>, timer_ms: u64, last_phase: u64, last_tail: i32 } // chrome button cell under the pointer / pressed down; TrackMouseEvent is armed once per entry
+    rail: Option<Rail>, timer_ms: u64, last_phase: u64, last_tail: i32,
+    border_on: bool, // prod142: the last known "accent_border" setting; outlives a "reset" that empties Model.cfg
+    edge: Option<u32> } // prod142: the edge line to draw (0xRRGGBB); None while inactive or off // chrome button cell under the pointer / pressed down; TrackMouseEvent is armed once per entry
 static mut APP: *mut App = null_mut();
 
 static HOVER: Mutex<u32> = Mutex::new(0); // the session row the pointer is on now (0 = none); a delayed request is sent only if it is still the one
@@ -3274,8 +3290,37 @@ fn opt_list(m: &Model, row: usize, th_name: &str) -> (&'static str, Vec<(String,
             if !cur.is_empty() && !found.contains(&cur) { v.push((format!("{cur}（設定済み）"), cur.clone())); }
             v.extend(found.into_iter().map(|x| (x.clone(), x)));
             (match a { Agent::OpenCode => "OpenCode のモデル", Agent::Codex => "Codex のモデル", _ => "Antigravity のモデル" }, v, cur) }
+        29 => ("ウィンドウの縁のアクセントカラー", vec![("オフ".into(), "false".into()), ("オン".into(), "true".into())], border_setting(c).to_string()), // prod142
         _ => ("Board: 右のチャット画面を外側クリックで閉じる", vec![("オフ".into(), "false".into()), ("オン".into(), "true".into())], c["board_outside_close"].as_bool().unwrap_or(true).to_string()),
     }
+}
+/// prod142: "accent_border" (default on)
+fn border_setting(c: &Value) -> bool { c["accent_border"].as_bool().unwrap_or(true) }
+/// prod142: HKCU AccentColor is 0xAABBGGRR; a COLORREF is 0x00BBGGRR
+fn accent_colorref(abgr: u32) -> u32 { abgr & 0x00ff_ffff }
+/// prod142: AccentColor as 0xRRGGBB, the form `rgb` takes
+fn accent_rgb(abgr: u32) -> u32 { let c = accent_colorref(abgr); (c & 0xff) << 16 | (c & 0xff00) | c >> 16 }
+unsafe fn read_accent() -> Option<u32> {
+    let (mut v, mut n) = (0u32, 4u32);
+    RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut c_void), Some(&mut n)).is_ok().then_some(v)
+}
+/// prod142: the Windows accent colour on the window's edge while it is active. The line is drawn by us inside the
+/// client (`Frame::edge`): our client covers the whole window and DWM's own border was not visible on screen. The
+/// DWM attribute is still set so that any edge pixel the system does draw has the same colour. Failures are silent.
+unsafe fn apply_border(app: &mut App, h: HWND, active: bool) {
+    let accent = if active && app.border_on { read_accent() } else { None };
+    let edge = accent.map(accent_rgb);
+    if edge != app.edge { app.edge = edge; app.m.dirty = true; }
+    let color = accent.map_or(DWMWA_COLOR_DEFAULT, accent_colorref);
+    let r = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &color as *const u32 as *const c_void, 4);
+    // tests only: DWM cannot read this attribute back, so the applied value is printed for evidence
+    if std::env::var_os("HACHIWARE_BORDER_LOG").is_some() { eprintln!("border active={} on={} color={color:#010x} ok={}", active as u8, app.border_on as u8, r.is_ok() as u8); }
+}
+/// prod142: re-apply when the setting changed (an empty cfg, as right after "reset", keeps the last value)
+unsafe fn sync_border(app: &mut App, h: HWND) {
+    if !app.m.cfg.is_object() { return; }
+    let on = border_setting(&app.m.cfg);
+    if on != app.border_on { app.border_on = on; apply_border(app, h, GetForegroundWindow() == h); }
 }
 /// prod68: apply the chosen option of `row` (saved at once, as the cycling rows were)
 unsafe fn apply_opt(app: &mut App, h: HWND, row: usize, id: &str) {
@@ -3293,6 +3338,7 @@ unsafe fn apply_opt(app: &mut App, h: HWND, row: usize, id: &str) {
         20 => { req_bg(json!({"cmd":"config_set","default_effort":id})); req_bg_reply(json!({"cmd":"config_get"})); }
         22 => { req_bg(json!({"cmd":"remote_set","enabled":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); } // prod139: switches the server now (the logon autostart is row 11)
         13..=15 => { req_bg(json!({"cmd":"config_set","worker_model":{"agent":WORKER_CLIS[row - 13].name(),"model":id}})); req_bg_reply(json!({"cmd":"config_get"})); } // prod138: "" = back to the CLI's own model
+        29 => { app.m.cfg["accent_border"] = json!(id == "true"); sync_border(app, h); req_bg(json!({"cmd":"config_set","accent_border":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); } // prod142: the edge changes at once
         _ => { req_bg(json!({"cmd":"config_set","board_outside_close":id == "true"})); req_bg_reply(json!({"cmd":"config_get"})); }
     }
 }
@@ -3311,7 +3357,7 @@ unsafe fn settings_row(app: &mut App, _h: HWND, i: usize) { // prod71: no row ne
     app.m.fontpick = None; app.m.optpick = None; app.m.keypick = None; app.m.key_rec = false; app.m.tpl = None; app.m.pairp = None; // prod69 / prod95: picking another row swaps the list beside the panel
     match i {
         6 | 7 => { if app.m.fonts.is_empty() { app.m.fonts = list_fonts(&app.g.dw); } app.m.fontpick = Some((i == 7, 0)); app.m.dirty = true; }
-        0 | 1 | 2 | 5 | 8 | 9 | 10 | 11 | 18 | 19 | 20 | 22 => { app.m.optpick = Some(i); }
+        0 | 1 | 2 | 5 | 8 | 9 | 10 | 11 | 18 | 19 | 20 | 22 | 29 => { app.m.optpick = Some(i); }
         17 => do_act(app, _h, Act::KeyOpen), // prod139: the keybinding list has its own row now (the keyboard icon in the header stays too)
         21 => { let def = tpl_default_name(&app.m.cfg); let sel = app.m.cfg["templates"].as_array().and_then(|a| a.iter().position(|t| t["name"] == def.as_str())).unwrap_or(0); app.m.tpl = Some(TplUi { sel, top: 0, arm: false }); if let Some(st) = app.m.set.as_mut() { st.edit = None; } }
         23 => { app.m.pairp = Some(PairUi::default()); if app.m.cfg["_remote"]["running"] == true { req_bg_reply(json!({"cmd":"remote_pair"})); } }
@@ -3643,7 +3689,10 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
     let app = &mut *APP;
     ensure_hist(&mut app.m); // prod96: load this session's sent inputs before any key can walk them (once per Buffer)
     match msg {
-        WM_APP => { drain(app); LRESULT(0) }
+        WM_APP => { drain(app); sync_border(app, h); LRESULT(0) }
+        // prod142: DefWindowProc must still see these (activation moves the keyboard focus)
+        WM_ACTIVATE => { apply_border(app, h, (wp.0 & 0xffff) != 0); DefWindowProcW(h, msg, wp, lp) }
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => { apply_border(app, h, GetForegroundWindow() == h); DefWindowProcW(h, msg, wp, lp) }
         WM_SYSKEYDOWN => { // Alt+Up / Alt+Down arrive here, not as WM_KEYDOWN: jump to the previous / next turn (chat) or chapter (archive detail)
             let vk = VIRTUAL_KEY(wp.0 as u16);
             if vk.0 == 0xE5 { return DefWindowProcW(h, msg, wp, lp); } // prod95: VK_PROCESSKEY = an IME is converting; the IME owns every key until it commits
@@ -3680,6 +3729,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let s = app.m.z(); // prod71: scale the WHOLE frame (chat, terminal, sidebar, cat, gauges - all at once); identity at 100%, so every pixel stays exactly as before
                 rt.SetTransform(&zoom_mtx(s)); // always set: the target outlives a zoom change, so going back to 100% must RESET the matrix (a stale 1.5 under 1.0 hit coordinates shifted every button)
                 f.draw(&app.m, (w as f32) / s, (hh as f32) / s); // draw in LOGICAL points; no drawing math was touched for any zoom step
+                if let Some(c) = app.edge { f.edge(c); } // prod142: last, over everything
                 // prod25 R1: a lost display device (RDP <-> console, GPU reset) makes EndDraw answer D2DERR_RECREATE_TARGET; drop the target so the next paint builds a new one (the brushes are made per frame, the DirectWrite objects do not depend on the device)
                 if std::env::var_os("HACHIWARE_SIZE_PROBE").is_some() { if let Some(hw) = &app.rt { let p = hw.GetPixelSize(); eprintln!("paint client={w}x{hh} rt={}x{} zoomed={}", p.width, p.height, IsZoomed(h).as_bool()); } } // test-only: client vs target size at every paint
                 let lost = matches!(rt.EndDraw(None, None), Err(e) if e.code().0 as u32 == 0x8899000C);
@@ -3996,7 +4046,8 @@ unsafe fn window() {
     if let Some(c) = req_after_start(json!({"cmd":"config_get"}), started) { m.default_cwd = jstr(&c["default_cwd"]); m.new_mode = new_mode_label(&c); m.cfg = c.clone(); m.ui_zoom = zoom_from_cfg(&c); if let Some(t) = c["theme"].as_str() { tname = t.to_string(); } m.scene = Scene::parse(c["scene"].as_str().unwrap_or("")); } // prod71: the saved zoom step is applied on the very first frame
     if m.cfg.is_null() { eprintln!("config_get failed (host not reachable); starting with built-in defaults"); }
     let theme_idx = THEME_NAMES.iter().position(|n| *n == tname).unwrap_or(0);
-    APP = Box::into_raw(Box::new(App { theme: theme(&tname), theme_idx, g: G::with(&m.cfg), m, rt: None, hits: vec![], ime: (0, 0), hi_surrogate: 0, sent_sizes: BTreeMap::new(), hover: None, pressed: None, tme_armed: false, rail: None, timer_ms: 0, last_phase: 0, last_tail: 0 }));
+    let border_on = border_setting(&m.cfg);
+    APP = Box::into_raw(Box::new(App { theme: theme(&tname), theme_idx, g: G::with(&m.cfg), m, rt: None, hits: vec![], ime: (0, 0), hi_surrogate: 0, sent_sizes: BTreeMap::new(), hover: None, pressed: None, tme_armed: false, rail: None, timer_ms: 0, last_phase: 0, last_tail: 0, border_on, edge: None }));
     req_bg(json!({"cmd":"archive","q":"","limit":0,"gen":0})); // prod32 → prod39: EVERY archived record for the session pane (0 = no cap; gen 0 = not an archive-screen search)
     spawn_reader();
     spawn_bg_worker(); // user-triggered requests leave the message loop immediately
@@ -4192,7 +4243,9 @@ unsafe fn png_mode(args: &[String]) {
     }
     let t1 = std::time::Instant::now();
     let (s, zm) = (m.z(), zoom_mtx(m.z())); // prod71: the same whole-UI scale the window applies at paint
-    rt.BeginDraw(); if s != 1.0 { rt.SetTransform(&zm); } f.draw(&m, w as f32 / s, h as f32 / s); rt.EndDraw(None, None).unwrap();
+    rt.BeginDraw(); if s != 1.0 { rt.SetTransform(&zm); } f.draw(&m, w as f32 / s, h as f32 / s);
+    if args.iter().any(|a| a == "--edge") { if let Some(v) = read_accent() { f.edge(accent_rgb(v)); } } // prod142: the active window's line, for pictures without a desktop
+    rt.EndDraw(None, None).unwrap();
     println!("frame: {} us, {} sessions, {} terms, {} hit regions", t1.elapsed().as_micros(), m.sessions.len(), m.terms.len(), f.hits.len());
     // prod105 offscreen driver: --drag x1,y1,x2,y2 presses at (x1,y1), moves to (x2,y2) and releases through the window's own
     // sel_down / sel_move / sel_up on the runs of the frame just drawn (--scroll N scrolls first); --keys-after-drag "..." then runs
@@ -4286,7 +4339,7 @@ unsafe fn png_mode(args: &[String]) {
         match click_at(&hits, m.picking(), x, y) {
             Some(a) => {
                 let label = act_label(&a);
-                let mut app = App { theme: th.clone(), theme_idx: 0, g, m, rt: None, hits, ime: (0, 0), hi_surrogate: 0, sent_sizes: Default::default(), hover: None, pressed: None, tme_armed: false, rail, timer_ms: 0, last_phase: 0, last_tail: 0 };
+                let mut app = App { theme: th.clone(), theme_idx: 0, g, m, rt: None, hits, ime: (0, 0), hi_surrogate: 0, sent_sizes: Default::default(), hover: None, pressed: None, tme_armed: false, rail, timer_ms: 0, last_phase: 0, last_tail: 0, border_on: true, edge: None };
                 spawn_bg_worker();
                 println!("click ({x:.0},{y:.0}) -> {label}");
                 do_act(&mut app, HWND(std::ptr::null_mut()), a);
@@ -4313,7 +4366,7 @@ unsafe fn png_mode(args: &[String]) {
         }
     } else if let Some(d) = get("--alt").and_then(|s| s.parse::<i32>().ok()) { // Alt+Up (-1) / Alt+Down (1) through the very rail_step the window's WM_SYSKEYDOWN calls
         let hits = std::mem::take(&mut f.hits); let rail = f.rail.take(); drop(f);
-        let mut app = App { theme: th.clone(), theme_idx: 0, g, m, rt: None, hits, ime: (0, 0), hi_surrogate: 0, sent_sizes: Default::default(), hover: None, pressed: None, tme_armed: false, rail, timer_ms: 0, last_phase: 0, last_tail: 0 };
+        let mut app = App { theme: th.clone(), theme_idx: 0, g, m, rt: None, hits, ime: (0, 0), hi_surrogate: 0, sent_sizes: Default::default(), hover: None, pressed: None, tme_armed: false, rail, timer_ms: 0, last_phase: 0, last_tail: 0, border_on: true, edge: None };
         let used = rail_step(&mut app, d);
         println!("alt {d}: used={used} scroll={} dscroll={}", app.m.cur.and_then(|c| app.m.sessions.get(&c)).map(|s| s.scroll as i64).unwrap_or(-1), app.m.arch.as_ref().map(|a| a.dscroll as i64).unwrap_or(-1));
     }
@@ -4889,7 +4942,7 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
     }
     #[test] fn every_setting_is_reachable_and_the_keys_row_is_a_row() { // prod139
         let mut m = Model::new(); m.cfg = json!({"workers": {"enabled": ["claude", "opencode", "codex", "antigravity"]}, "summary_source": "local"});
-        let mut ids = settings_rows(&m); ids.sort(); assert_eq!(ids, (0..29).filter(|i| *i != 25).collect::<Vec<usize>>(), "every id once (the Claude command row 25 is the Claude-source twin of the local URL + model rows 3 / 24)");
+        let mut ids = settings_rows(&m); ids.sort(); assert_eq!(ids, (0..30).filter(|i| *i != 25).collect::<Vec<usize>>(), "every id once (the Claude command row 25 is the Claude-source twin of the local URL + model rows 3 / 24)");
         m.cfg["summary_source"] = json!("claude"); assert!(settings_rows(&m).contains(&25) && !settings_rows(&m).contains(&24) && !settings_rows(&m).contains(&3));
         assert!(settings_rows(&m).iter().position(|r| *r == 17).unwrap() < 8, "the keybinding row is among the first rows, not behind a scroll");
         m.cfg = json!({"templates": [{"name": "a"}, {"name": "b"}], "default_template": "b", "default_model": "opus", "remote": {"enabled": true}});
@@ -4898,7 +4951,7 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
     }
     #[test] fn the_settings_rows_scroll_instead_of_crushing() { // prod139
         let mut m = Model::new(); m.cfg = json!({"workers": {"enabled": ["claude", "opencode", "codex", "antigravity"]}, "summary_source": "local"}); let n = settings_rows(&m).len();
-        assert_eq!(settings_vis(&m, 1500.0), n, "a tall window shows every row at the normal pitch");
+        assert_eq!(settings_vis(&m, 1600.0), n, "a tall window shows every row at the normal pitch");
         let v = settings_vis(&m, 780.0); assert!(v < n && v >= 5, "{v}"); assert_eq!(settings_rh(780.0, v), 46.0, "the pitch is not tightened - the rest scrolls");
         assert_eq!(settings_vis(&m, 300.0), 5, "never fewer than 5");
     }
@@ -4908,6 +4961,13 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
         assert!(remote_value(&c).contains("起動できません")); assert_eq!(remote_value(&json!({})), "オフ（スマホからは接続できません）");
         assert!(keys_value(&json!({})).contains("すべて既定"));
     }
+    #[test] fn accent_border_setting_and_colour() { // prod142
+        assert!(border_setting(&json!({}))); assert!(!border_setting(&json!({"accent_border": false})));
+        assert_eq!(accent_colorref(0xffd4_7800), 0x00d4_7800, "#0078D4: the alpha byte goes, the BGR order stays");
+        assert_eq!((accent_rgb(0xffd4_7800), accent_rgb(0xff6a_cc00)), (0x0078d4, 0x00cc6a), "the low byte is red");
+        let mut m = Model::new(); m.cfg = json!({"accent_border": false});
+        let (_, o, cur) = opt_list(&m, 29, "ink"); assert_eq!((o.len(), cur.as_str()), (2, "false"));
+    }
     #[test] fn cfg_zoom_is_a_listed_step_or_100() {
         assert_eq!(zoom_from_cfg(&json!({})), 100); assert_eq!(zoom_from_cfg(&json!({"ui_zoom": 125})), 125);
         assert_eq!(zoom_from_cfg(&json!({"ui_zoom": 107})), 100); assert_eq!(zoom_from_cfg(&json!({"ui_zoom": "x"})), 100);
@@ -4915,7 +4975,7 @@ mod prod71_tests { // whole-UI zoom: the ladder only, the wheel walks it, the se
     }
     #[test] fn the_zoom_row_shows_the_steps_and_never_removes_an_item() {
         let mut m = Model::new(); m.cfg = json!({"summary_source": "cloud"});
-        assert_eq!(settings_rows(&m), vec![0, 2, 9, 6, 7, 8, 17, 4, 1, 18, 21, 19, 20, 5, 25, 10, 22, 28, 11, 23, 12, 16, 26, 27]); // prod139: grouped; the Claude command row while the source is Claude; 子ワーカー without a model row until a CLI is defined
+        assert_eq!(settings_rows(&m), vec![0, 2, 9, 29, 6, 7, 8, 17, 4, 1, 18, 21, 19, 20, 5, 25, 10, 22, 28, 11, 23, 12, 16, 26, 27]); // prod139: grouped; the Claude command row while the source is Claude; 子ワーカー without a model row until a CLI is defined
         m.cfg["summary_source"] = json!("local"); assert!(settings_rows(&m).contains(&3), "the URL row stays with the local source");
         let (label, opts, cur) = opt_list(&m, 9, "ink"); assert!(label.contains("ズーム"));
         assert_eq!(opts.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), ["80", "90", "100", "110", "125", "150"]);
