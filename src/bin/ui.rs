@@ -76,7 +76,7 @@ struct Model { sessions: BTreeMap<u32, Sess>, terms: BTreeMap<u32, TermUi>, cur:
     eat_char: Option<char>, // prod97
     md_copy: Option<(u32, usize, usize)>, // prod116: the code-block copy button last pressed (sid, block key, fence index), so it can say コピー済
     set_top: usize, tpl: Option<TplUi>, pairp: Option<PairUi>, // prod139: first settings row shown (the rows scroll), the template editor and the phone-pairing panel (side panels like the keybinding list)
-    sel: Option<Sel> } // prod105: the mouse selection in the chat text: the WM_CHAR the KEYDOWN just consumed (Tab, Enter, Backspace, Ctrl+], ...), dropped once when it arrives
+    sel: Option<Sel>, tsel: Option<TSel>, tsel_text: String, copy_held: bool, wheel: (u32, f32) } // prod105: the mouse selection in the chat text: the WM_CHAR the KEYDOWN just consumed (Tab, Enter, Backspace, Ctrl+], ...), dropped once when it arrives
 // menu_perm: the open menu is the permission menu (else model / effort)
 #[derive(Default)] struct SetUi { edit: Option<usize>, buf: String }
 /// prod139: the template editor. sel = index into `tpl_list`, top = first list row shown, arm = 削除 was pressed once (the second press deletes)
@@ -196,7 +196,7 @@ fn keypick_max(ph: f32) -> usize { keys::SPECS.len().saturating_sub(keypick_rows
 fn arch_wheel(a: &mut Arch, notches: f32, h: f32) { let max = a.items.len().saturating_sub(arch_rows_fit(h));
     a.top = ((a.top as i64 + (notches * 3.0).round() as i64).clamp(0, max as i64)) as usize }
 impl Model {
-    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, opt_top: 0, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, agent_menu: false, np: NewPick::default(), dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, ime_burst: 0, ime_single: false, eat_char: None, md_copy: None, set_top: 0, tpl: None, pairp: None, sel: None } }
+    fn new() -> Model { Model { sessions: BTreeMap::new(), terms: BTreeMap::new(), cur: None, focus: Focus::Chat, replayed: false, connected: false, dirty: true, expand_all: false, default_cwd: String::new(), new_mode: String::new(), notice: String::new(), copied: String::new(), ask_fetch: false, usage: Value::Null, summaries: BTreeMap::new(), hover_sid: None, arch: None, arch_items: Vec::new(), arch_open: false, fonts: Vec::new(), fontpick: None, optpick: None, opt_top: 0, side_scroll: 0.0, scene: Scene::Normal, tail: Default::default(), stretch_at: 0, panel: false, tip: None, last_input: now_ms(), pose_force: None, outline_open: false, tail_t: now_ms(), set: None, menu: None, menu_perm: false, menu_eff: false, card_menu: None, agent_menu: false, np: NewPick::default(), dragging: false, over_div: false, cfg: Value::Null, board: false, board_drawer: false, board_scroll: 0.0, board_pin: false, ui_zoom: 100, lvl: [0.0; 5], mic: Mic::Idle, keypick: None, key_rec: false, key_top: 0, ime_burst: 0, ime_single: false, eat_char: None, md_copy: None, set_top: 0, tpl: None, pairp: None, sel: None, tsel: None, tsel_text: String::new(), copy_held: false, wheel: (0, 0.0) } }
     /// prod71: the paint-time scale of the WHOLE UI. All drawing stays in LOGICAL points; only the render target's
     /// transform scales, so chat / terminal / sidebar / cat / gauges grow together and a 100% frame is bit-identical.
     fn z(&self) -> f32 { self.ui_zoom as f32 / 100.0 }
@@ -356,10 +356,10 @@ fn apply(m: &mut Model, ev: &Value) {
         "chat" => chat_event(m, ev["sid"].as_u64().unwrap_or(0) as u32, &ev["line"]),
         "term_open" => {
             let tid = ev["tid"].as_u64().unwrap_or(0) as u32;
-            m.terms.insert(tid, TermUi { sid: ev["sid"].as_u64().unwrap_or(0) as u32, term: Term::new(ev["cols"].as_u64().unwrap_or(80) as u16, ev["rows"].as_u64().unwrap_or(24) as u16), blocks: vec![], view: None });
+            m.terms.insert(tid, TermUi { sid: ev["sid"].as_u64().unwrap_or(0) as u32, term: new_pane_term(ev["cols"].as_u64().unwrap_or(80) as u16, ev["rows"].as_u64().unwrap_or(24) as u16), blocks: vec![], view: None });
             if m.replayed { m.focus = Focus::Term(tid); }
         }
-        "term" => if let Some(t) = m.terms.get(&(ev["tid"].as_u64().unwrap_or(0) as u32)) { t.term.write(&b64dec(ev["data"].as_str().unwrap_or(""))); },
+        "term" => { let tid = ev["tid"].as_u64().unwrap_or(0) as u32; if let Some(t) = m.terms.get(&tid) { t.term.write(&b64dec(ev["data"].as_str().unwrap_or(""))); } term_sel_check(m, tid); }
         "block" => if let Some(t) = m.terms.get_mut(&(ev["tid"].as_u64().unwrap_or(0) as u32)) {
             t.blocks.push(BlockUi { n: ev["n"].as_u64().unwrap_or(0) as u32, cmd: jstr(&ev["cmd"]), output: jstr(&ev["output"]), exit: ev["exit"].as_i64(), ms: ev["ms"].as_u64().unwrap_or(0) });
             if t.blocks.len() > 200 { t.blocks.remove(0); if let Some(v) = t.view { t.view = v.checked_sub(1); } }
@@ -1014,6 +1014,91 @@ unsafe fn sel_move(m: &mut Model, x: f32, y: f32) {
 /// button up: a plain click (nothing dragged) leaves no selection
 fn sel_up(m: &mut Model) {
     if let Some(s) = m.sel.as_mut().filter(|s| s.down) { s.down = false; if s.a == s.f { m.sel = None; } m.dirty = true; }
+}
+// ---------------------------------------------------------------- prod143: selecting text on the live terminal screen
+// The selection itself belongs to libghostty (it follows output, scrolling and reflow); here is only the pointer gesture.
+#[derive(Clone, Copy)] struct TSel { tid: u32, at: (u16, u16), px: f32, py: f32, down: bool, on: bool } // on = dragged far enough to have selected something
+const SCROLLBACK_LINES: usize = 10_000; const SCROLLBACK_BYTES: usize = 32 << 20; // prod144, per pane
+fn new_pane_term(cols: u16, rows: u16) -> Term { let t = Term::new(cols, rows); t.set_scrollback(SCROLLBACK_BYTES, SCROLLBACK_LINES); t }
+/// prod144: one wheel turn at (x,y), `notches` > 0 = up. None = the pointer is on no live pane (the chat scrolls as before).
+/// Some(bytes) = the pane took it; `bytes` go to its shell (mouse report / arrow keys), empty when only the history moved.
+fn term_wheel(m: &mut Model, x: f32, y: f32, notches: f32, shift: bool) -> Option<(u32, Vec<u8>)> {
+    let a = TAREAS.with(|a| a.borrow().iter().find(|a| x >= a.1 - 8.0 && x < a.3 + 8.0 && y >= a.2 - 26.0 && y < a.4 + 6.0).copied())?; // the whole pane, header and margins included
+    if !sel_ok(m) { return None; }
+    let t = &m.terms.get(&a.0)?.term;
+    let (report, alt) = (!shift && t.mouse_tracking(), !shift && t.alternate_screen());
+    // a program gets one report per notch, everything else 3 rows / 3 arrows; touchpads send fractions, so the rest is carried over
+    let carry = if m.wheel.0 == a.0 { m.wheel.1 } else { 0.0 };
+    let sum = carry + notches * if report { 1.0 } else { 3.0 };
+    let steps = sum.trunc() as isize;
+    m.wheel = (a.0, sum - steps as f32);
+    if steps == 0 { return Some((a.0, vec![])); }
+    let (up, n) = (steps > 0, steps.unsigned_abs().min(100));
+    if report {
+        let one = t.wheel_report(up, area_cell(&a, x, y));
+        if !one.is_empty() { return Some((a.0, one.repeat(n))); }
+    }
+    if alt { return Some((a.0, (if up { b"\x1b[A" } else { b"\x1b[B" }).repeat(n))); }
+    // a press that has not moved yet is only a screen cell: pin it to its text before the rows move under it
+    if let Some(s) = m.tsel.as_mut().filter(|s| s.down && !s.on && s.tid == a.0) { s.on = t.select(s.at, s.at); }
+    t.scroll_rows(-steps); m.dirty = true;
+    term_sel_move(m, x, y); // a drag in progress reaches on into the rows just revealed
+    Some((a.0, vec![]))
+}
+/// input really goes to the shell: the selection ends and the view returns to the newest line
+fn term_to_bottom(m: &mut Model, tid: u32) { term_sel_clear(m); if let Some(t) = m.terms.get(&tid) { t.term.scroll_bottom(); } m.dirty = true; }
+/// after output: once the selected rows have left the history the library puts the band on unrelated text - drop the band (the kept copy stays)
+fn term_sel_check(m: &mut Model, tid: u32) {
+    let Some(s) = m.tsel.filter(|s| s.on && !s.down && s.tid == tid) else { return };
+    if let Some(t) = m.terms.get(&s.tid) { if t.term.selection_text().is_some_and(|now| now != m.tsel_text) { t.term.clear_selection(); } }
+}
+/// (tid, text area l,t,r,b, cell w,h) of every LIVE pane of the last frame
+type TArea = (u32, f32, f32, f32, f32, f32, f32);
+thread_local! { static TAREAS: std::cell::RefCell<Vec<TArea>> = std::cell::RefCell::new(Vec::new()); }
+fn term_area(tid: u32) -> Option<TArea> { TAREAS.with(|a| a.borrow().iter().find(|a| a.0 == tid).copied()) }
+fn area_cell(a: &TArea, x: f32, y: f32) -> (u16, u16) { (((x - a.1) / a.5).floor().max(0.0) as u16, ((y - a.2) / a.6).floor().max(0.0) as u16) } // the far edge is clamped by the Term
+fn term_sel_clear(m: &mut Model) { if m.tsel.take().is_some() { m.dirty = true; } for t in m.terms.values() { t.term.clear_selection(); } }
+/// button down at (x,y): a drag may start when the point is on a live pane's text. The window then captures the mouse.
+fn term_sel_down(m: &mut Model, x: f32, y: f32) -> bool {
+    term_sel_clear(m);
+    let Some(a) = TAREAS.with(|a| a.borrow().iter().find(|a| x >= a.1 && x < a.3 && y >= a.2 && y < a.4).copied()) else { return false };
+    if !sel_ok(m) { return false; }
+    m.sel = None; m.focus = Focus::Term(a.0); m.tsel = Some(TSel { tid: a.0, at: area_cell(&a, x, y), px: x, py: y, down: true, on: false }); m.dirty = true; true
+}
+fn term_sel_move(m: &mut Model, x: f32, y: f32) {
+    let Some(mut sel) = m.tsel.filter(|s| s.down) else { return };
+    let (Some(a), Some(t)) = (term_area(sel.tid), m.terms.get(&sel.tid)) else { return };
+    let c = area_cell(&a, x, y);
+    if sel.on { if !t.term.extend_selection(c) { return; } } else if (x - sel.px).abs() >= a.5 / 2.0 || (y - sel.py).abs() >= a.6 / 2.0 { /* half a cell of travel: a shaky click selects nothing */ sel.on = t.term.select(sel.at, c); } else { return; }
+    m.tsel_text = t.term.selection_text().unwrap_or_default(); // kept now: once the rows fall out of the scrollback the library hands back other text
+    m.tsel = Some(sel); m.dirty = true;
+}
+/// button up: a click that dragged nothing leaves no selection
+fn term_sel_up(m: &mut Model) { if let Some(s) = m.tsel.as_mut() { s.down = false; if !s.on { m.tsel = None; } } }
+/// the pane whose selection Ctrl+C would copy: focused, live, of the open session. Scrolled off screen still counts: output must not turn a copy into an interrupt
+fn term_selected(m: &Model) -> Option<u32> {
+    let Focus::Term(tid) = m.focus else { return None };
+    let t = m.terms.get(&tid)?;
+    (sel_ok(m) && m.cur == Some(t.sid) && t.view.is_none() && m.tsel.is_some_and(|s| s.on && s.tid == tid)).then_some(tid)
+}
+/// Ctrl+C / Ctrl+Shift+C on a focused pane. None = not ours (Ctrl+C then reaches the shell as the interrupt);
+/// Some(text) = the press is consumed and nothing goes to the shell; `text` is what to put on the clipboard.
+fn term_copy_key(m: &mut Model, vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> Option<Option<String>> {
+    if !ctrl || alt || vk != VIRTUAL_KEY(b'C' as u16) || !matches!(m.focus, Focus::Term(_)) || !sel_ok(m) { return None; }
+    if term_selected(m).is_some() {
+        let text = std::mem::take(&mut m.tsel_text);
+        term_sel_clear(m); m.copy_held = true; m.dirty = true;
+        return Some(Some(text).filter(|t| !t.is_empty()));
+    }
+    if repeat && m.copy_held { return Some(None); } // the key that copied is still held: its repeats must not interrupt
+    m.copy_held = false;
+    shift.then_some(None) // Ctrl+Shift+C never reaches the shell
+}
+/// one WM_CHAR for a focused pane -> the bytes for the shell (None: the KEYDOWN already consumed this press)
+fn term_char(m: &mut Model, c: char) -> Option<Vec<u8>> {
+    if m.eat_char.take() == Some(c) { return None; }
+    if let Focus::Term(tid) = m.focus { term_to_bottom(m, tid); }
+    Some(if c == '\u{8}' { vec![0x7f] } else { c.to_string().into_bytes() })
 }
 /// short name for an action, used by --dump-hits and --click output so scripts can assert on it
 fn act_label(a: &Act) -> String {
@@ -1698,6 +1783,7 @@ impl Frame<'_> {
         self.hits.push(Hit { r, a: Act::BoardPick(s.id) });
     }
     unsafe fn draw(&mut self, m: &Model, w: f32, h: f32) {
+        TAREAS.with(|a| a.borrow_mut().clear()); // prod143
         self.draw_inner(m, w, h);
         let (front, rest): (Vec<Hit>, Vec<Hit>) = std::mem::take(&mut self.hits).into_iter().partition(|hh| matches!(hh.a, Act::Jump(_))); self.hits = front; self.hits.extend(rest); // the outline sits over the chat: its rows are tested first
         if m.panel && m.arch.is_none() { self.draw_panel(m); }
@@ -2750,6 +2836,7 @@ impl Frame<'_> {
                 if focused { self.br.SetColor(&rgb(th.acc)); self.rt.DrawRectangle(&rect(area.left - 2.0, area.top - 2.0, area.right + 2.0, area.bottom + 2.0), &self.br, 1.0, None); }
                 let (cols, rows) = (((area.right - area.left) / g.cw).floor().max(10.0) as u16, ((area.bottom - area.top) / g.ch).floor().max(3.0) as u16);
                 self.term_want.push((*tid, cols, rows));
+                if t.view.is_none() { TAREAS.with(|a| a.borrow_mut().push((*tid, area.left, area.top, area.right, area.bottom, g.cw, g.ch))); } // prod143
                 self.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 self.caret.set(None);
                 let rows = self.draw_term(&t.term, area.left, area.top, focused);
@@ -2815,6 +2902,7 @@ impl Frame<'_> {
         while ghostty_render_state_row_iterator_next(t.rows_it) {
             ghostty_render_state_row_get(t.rows_it, ROW_CELLS, &mut t.cells.clone() as *mut H as *mut c_void);
             let mut x = 0u32;
+            let picked = t.row_selection(); // prod143
             let mut glyphs: Vec<(D2D_RECT_F, Rgb, Vec<u16>, u16)> = Vec::new();
             let (mut rc, mut rx): (Vec<char>, Vec<u32>) = (vec![], vec![]);
             while ghostty_render_state_row_cells_next(t.cells) {
@@ -2828,6 +2916,11 @@ impl Frame<'_> {
                 let (px, py) = (ox + x as f32 * g.cw, oy + y as f32 * g.ch);
                 let r = rect(px, py, px + g.cw * if wide == 1 { 2.0 } else { 1.0 }, py + g.ch);
                 if has_bg { self.br.SetColor(&col(bg)); self.rt.FillRectangle(&r, &self.br); }
+                // prod143: the chat's band (accent 30%) behind the glyph; a wide character is highlighted whole, whichever half was picked
+                if picked.is_some_and(|(a, b)| { let hit = |x: u32| x >= a && x <= b; hit(x) || (wide == 1 && hit(x + 1)) || (wide == 2 && x > 0 && hit(x - 1)) }) {
+                    let ground = if has_bg { (bg.r as u32) << 16 | (bg.g as u32) << 8 | bg.b as u32 } else if self.th.dot { self.th.side } else { (colors.background.r as u32) << 16 | (colors.background.g as u32) << 8 | colors.background.b as u32 };
+                    self.br.SetColor(&rgb(mix(ground, self.th.acc, 0.30))); self.rt.FillRectangle(&r, &self.br);
+                }
                 let mut tmp = [0u8; 64]; let mut b = Buffer { ptr: tmp.as_mut_ptr(), cap: 64, len: 0 };
                 ghostty_render_state_row_cells_get(t.cells, C_UTF8, &mut b as *mut _ as *mut c_void);
                 if wide != 2 { if b.len > 0 { for ch in String::from_utf8_lossy(&tmp[..b.len]).chars() { rc.push(ch); rx.push(x); } } else { rc.push(' '); rx.push(x); } }
@@ -3449,6 +3542,7 @@ unsafe fn settings_char(app: &mut App, h: HWND, c: char) {
     }
 }
 unsafe fn do_act(app: &mut App, hwnd: HWND, a: Act) {
+    term_sel_clear(&mut app.m); // prod143: any button / session switch / focus change ends the terminal selection
     match a {
         Act::Select(id) => { app.m.cur = Some(id); app.m.focus = Focus::Chat; mark_seen(&mut app.m, id); }
         Act::JumpUnread => if let Some(id) = latest_unread(&app.m) { app.m.cur = Some(id); app.m.focus = Focus::Chat; if app.m.board { app.m.board_drawer = true; } mark_seen(&mut app.m, id); },
@@ -3745,6 +3839,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_LBUTTONUP => { // prod51: drop the divider; remember the share the way the layout really applied it
             if app.m.sel.map_or(false, |s| s.down) { sel_up(&mut app.m); let _ = ReleaseCapture(); return LRESULT(0); } // prod105: the selection is final
+            if app.m.tsel.map_or(false, |s| s.down) { term_sel_up(&mut app.m); let _ = ReleaseCapture(); return LRESULT(0); } // prod143
             if app.m.dragging {
                 app.m.dragging = false; let _ = ReleaseCapture(); let mut rc = RECT::default(); let _ = GetClientRect(h, &mut rc); let w = (rc.right - rc.left) as f32 / app.m.z(); // prod71: term_ratio is measured in LOGICAL px like the drag itself
                 let eff = term_width(w, term_ratio(&app.m)) / (w - SIDEBAR_W).max(1.0); app.m.cfg["term_ratio"] = json!(eff);
@@ -3763,9 +3858,10 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let (x, y) = ((lp.0 & 0xffff) as i16 as f32, (lp.0 >> 16 & 0xffff) as i16 as f32);
             let (x, y) = (x / app.m.z(), y / app.m.z()); // prod71: hits are recorded in LOGICAL points (the frame is drawn scaled); at 100% the divided values are byte-identical
             if matches!(click_at(&app.hits, app.m.picking(), x, y), Some(Act::Divider)) { app.m.dragging = true; let _ = SetCapture(h); app.m.dirty = true; return LRESULT(0); } // prod51: start dragging the chat | terminal divider
+            term_sel_clear(&mut app.m); // prod143
             // prod105: text is no hit region (buttons, links and tool rows are), so a press that lands on no action - or on the board's Nop shield - starts a selection
             match click_at(&app.hits, app.m.picking(), x, y) {
-                Some(a) if !matches!(a, Act::Nop) => { app.m.sel = None; app.m.dirty = true; do_act(app, h, a); }
+                Some(a) if !matches!(a, Act::Nop) => { app.m.sel = None; app.m.dirty = true; let pane = matches!(a, Act::FocusTerm(_)); do_act(app, h, a); if pane && term_sel_down(&mut app.m, x, y) { let _ = SetCapture(h); } } // prod143: a press on a pane's text may become a selection
                 _ => { if sel_down(&mut app.m, x, y) { let _ = SetCapture(h); } else { app.m.dirty = true; } }
             }
             LRESULT(0)
@@ -3798,6 +3894,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             else if ptx < SIDEBAR_W && pty > BAR_H { // prod25 R3: the wheel over the sidebar scrolls the session list
                 let (_, smax) = side_geom(&app.m, lh); app.m.side_scroll = (app.m.side_scroll - d * 60.0).clamp(0.0, smax); app.m.dirty = true; return LRESULT(0);
             }
+            if let Some((tid, bytes)) = term_wheel(&mut app.m, ptx, pty, d, shift_down()) { if !bytes.is_empty() { send_term(app, tid, &bytes); } return LRESULT(0); } // prod144
             if let Some(a) = app.m.arch.as_mut() { arch_wheel(a, d, lh); app.m.dirty = true; } // 3.4: the wheel scrolls the archive list while that screen is open
             else if let Some(s) = app.m.cur.and_then(|c| app.m.sessions.get_mut(&c)) { s.scroll = (s.scroll + d * 60.0).max(0.0); app.m.dirty = true; }
             LRESULT(0)
@@ -3818,7 +3915,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if app.m.board && !app.m.board_drawer { return LRESULT(0); } // no chat is on screen: typing must not land in a hidden input
             if app.m.arch.is_some() { arch_char(app, h, c); app.m.dirty = true; return LRESULT(0); } // 3.4: the archive screen owns the keyboard while open
             match app.m.focus {
-                Focus::Term(tid) => { let mut b = [0u8; 4]; if c == '\u{8}' { send_term(app, tid, b"\x7f") } else { send_term(app, tid, c.encode_utf8(&mut b).as_bytes()) } }
+                Focus::Term(tid) => if let Some(b) = term_char(&mut app.m, c) { send_term(app, tid, &b) }
                 Focus::Chat => {
                     if c == '\u{16}' { // Ctrl+V: text wins (Word/Excel put both on the clipboard); an image only when there is no text
                         match clipboard_text(h).filter(|t| !t.is_empty()) { Some(t) => if let Some(s) = app.m.cur.and_then(|x| app.m.sessions.get_mut(&x)) { s.ed.insert_str(&t.replace("\r\n", "\n")); }, None => paste_image(app, h) } }
@@ -3850,6 +3947,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     chat_copy(&mut app.m, h, vk == VIRTUAL_KEY(b'X' as u16)); return LRESULT(0);
                 }
             }
+            if let Some(t) = term_copy_key(&mut app.m, vk, ctrl, alt, shift, lp.0 & (1 << 30) != 0) { app.m.eat_char = Some('\u{3}'); if let Some(t) = t { set_clipboard(h, &t); } return LRESULT(0); } // prod143: its WM_CHAR (0x03) must not reach the shell
             if ctrl && shift_down() && vk == VIRTUAL_KEY(b'T' as u16) { // prod68: opens the theme list (no cycling)
                 app.m.fontpick = None; app.m.optpick = Some(0); app.m.dirty = true; return LRESULT(0);
             }
@@ -3871,7 +3969,7 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if let Focus::Term(tid) = app.m.focus {
                 if ctrl && (vk == VK_UP || vk == VK_DOWN) { do_act(app, h, if vk == VK_UP { Act::BlockPrev(tid) } else { Act::BlockNext(tid) }); return LRESULT(0); } // 3.17 prompt jump
                 let seq: Option<&[u8]> = match vk { VK_UP => Some(b"\x1b[A"), VK_DOWN => Some(b"\x1b[B"), VK_RIGHT => Some(b"\x1b[C"), VK_LEFT => Some(b"\x1b[D"), VK_DELETE => Some(b"\x1b[3~"), VK_HOME => Some(b"\x1b[H"), VK_END => Some(b"\x1b[F"), VK_PRIOR => Some(b"\x1b[5~"), VK_NEXT => Some(b"\x1b[6~"), _ => None };
-                if let Some(s) = seq { send_term(app, tid, s); return LRESULT(0); }
+                if let Some(s) = seq { term_to_bottom(&mut app.m, tid); send_term(app, tid, s); return LRESULT(0); }
             }
             DefWindowProcW(h, msg, wp, lp)
         }
@@ -3950,6 +4048,8 @@ unsafe extern "system" fn wndproc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let z = app.m.z(); let (mx, my) = (mx / z, my / z); // prod71: hover/hits/rail all live in LOGICAL points; ÷1.0 at 100% changes nothing
             if app.m.sel.map_or(false, |s| s.down) { // prod105: the far end of the selection follows the pointer; a lost button (alt-tab) ends it
                 if wp.0 & 1 == 0 { sel_up(&mut app.m); let _ = ReleaseCapture(); } else { sel_move(&mut app.m, mx, my); return LRESULT(0); } }
+            if app.m.tsel.map_or(false, |s| s.down) { // prod143
+                if wp.0 & 1 == 0 { term_sel_up(&mut app.m); let _ = ReleaseCapture(); } else { term_sel_move(&mut app.m, mx, my); return LRESULT(0); } }
             if app.m.dragging { let mut rc = RECT::default(); let _ = GetClientRect(h, &mut rc); app.m.cfg["term_ratio"] = json!(ratio_for_x(mx, (rc.right - rc.left) as f32 / z)); app.m.dirty = true; return LRESULT(0); } // prod51: follows the pointer while dragging
             { let over = matches!(hit_at(&app.hits, mx, my), Some(Act::Divider)); if over != app.m.over_div { app.m.over_div = over; app.m.dirty = true; } }
             let act = hit_at(&app.hits, mx, my);
@@ -4261,6 +4361,43 @@ unsafe fn png_mode(args: &[String]) {
         let (s, zm) = (m.z(), zoom_mtx(m.z()));
         rt.BeginDraw(); if s != 1.0 { rt.SetTransform(&zm); } f.draw(&m, w as f32 / s, h as f32 / s); rt.EndDraw(None, None).unwrap();
     }
+    // prod143 offscreen driver: --tdrag x1,y1,x2,y2 is the drag on a terminal pane (same click_at test and term_sel_* as the window);
+    // --tkeys "Ctrl+C;repeat:Ctrl+C;Ctrl+Shift+C;type:ab" then presses keys on the focused pane (term_copy_key / term_char), sending with a blocking request.
+    // prod144: --wheel-at x,y,n is one wheel turn at that point before the drag (repeatable, in order); a "wheel:N" / "shift-wheel:N"
+    // segment of --tkeys turns it over the dragged pane afterwards. Both run the window's term_wheel, else its chat scroll.
+    let pos = |m: &Model, tid: u32| m.terms.get(&tid).map(|t| { let s = t.term.scrollbar(); format!("offset={} total={} len={}", s.offset, s.total, s.len) }).unwrap_or_default();
+    let turn = |m: &mut Model, x: f32, y: f32, n: f32, shift: bool| match term_wheel(m, x, y, n, shift) {
+        Some((tid, b)) => { if !b.is_empty() { let _ = req(json!({"cmd":"term_in","tid":tid,"data":b64enc(&b)})); } println!("wheel {n}: pane sent={:?} {}", String::from_utf8_lossy(&b), pos(m, tid)); }
+        None => { if let Some(s) = m.cur.and_then(|c| m.sessions.get_mut(&c)) { s.scroll = (s.scroll + n * 60.0).max(0.0); println!("wheel {n}: chat scroll={}", s.scroll); } }
+    };
+    for v in args.iter().enumerate().filter(|(_, a)| *a == "--wheel-at").filter_map(|(i, _)| args.get(i + 1)).map(|v| v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect::<Vec<_>>()) {
+        if v.len() == 3 { turn(&mut m, v[0], v[1], v[2], false); }
+    }
+    if let Some(v) = get("--tdrag").map(|t| t.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect::<Vec<_>>()).filter(|v| v.len() == 4) {
+        let started = matches!(click_at(&f.hits, m.picking(), v[0], v[1]), Some(Act::FocusTerm(_))) && term_sel_down(&mut m, v[0], v[1]);
+        term_sel_move(&mut m, v[2], v[3]); term_sel_up(&mut m);
+        println!("tdrag started={started} selected={}", term_selected(&m).is_some());
+        println!("tdrag-text={}", term_selected(&m).map(|_| m.tsel_text.clone()).unwrap_or_default().replace('\n', "\\n"));
+        for seg in get("--tkeys").unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
+            let Focus::Term(tid) = m.focus else { println!("tkeys {seg}: no pane focused"); continue };
+            if let Some((shift, n)) = seg.strip_prefix("wheel:").map(|n| (false, n)).or_else(|| seg.strip_prefix("shift-wheel:").map(|n| (true, n))) { turn(&mut m, v[0], v[1], n.parse().unwrap_or(0.0), shift); println!("tkeys {seg}: selected={}", term_selected(&m).is_some()); continue; }
+            let (seg2, repeat) = seg.strip_prefix("repeat:").map_or((seg, false), |s| (s, true));
+            let mut sent: Vec<u8> = vec![];
+            if let Some(t) = seg2.strip_prefix("type:") { for c in t.replace("\\r", "\r").chars() { m.eat_char = None; sent.extend(term_char(&mut m, c).unwrap_or_default()); } }
+            else if seg2 == "Ctrl+C" || seg2 == "Ctrl+Shift+C" {
+                m.eat_char = None;
+                if let Some(t) = term_copy_key(&mut m, VIRTUAL_KEY(b'C' as u16), true, false, seg2.contains("Shift"), repeat) { m.eat_char = Some('\u{3}'); if let Some(t) = t { set_clipboard(HWND(null_mut()), &t); } }
+                sent.extend(term_char(&mut m, '\u{3}').unwrap_or_default());
+            } else { println!("tkeys unknown: {seg}"); continue; }
+            if !sent.is_empty() { let _ = req(json!({"cmd":"term_in","tid":tid,"data":b64enc(&sent)})); }
+            println!("tkeys {seg}: sent={:?} selected={} {}", String::from_utf8_lossy(&sent), term_selected(&m).is_some(), pos(&m, tid));
+        }
+        println!("tdrag-clip={}", unsafe { clipboard_text(HWND(null_mut())) }.unwrap_or_default().replace('\n', "\\n"));
+        f.hits.clear(); f.rail = None;
+        let (s, zm) = (m.z(), zoom_mtx(m.z()));
+        rt.BeginDraw(); if s != 1.0 { rt.SetTransform(&zm); } f.draw(&m, w as f32 / s, h as f32 / s); rt.EndDraw(None, None).unwrap();
+    }
+    if args.iter().any(|a| a == "--dump-tareas") { TAREAS.with(|a| for a in a.borrow().iter() { println!("tarea tid={} x={:.0} y={:.0} r={:.0} b={:.0} cw={} ch={}", a.0, a.1, a.2, a.3, a.4, a.5, a.6); }); }
     // --dump-block: the command blocks the UI holds and which one is shown (3.17), for E2E; printed again after --click
     let dump_block = |m: &Model| for (tid, t) in &m.terms { println!("blocks tid={tid} count={} view={}", t.blocks.len(), t.view.map(|i| (i + 1).to_string()).unwrap_or("live".into()));
         if let Some(b) = t.view.and_then(|i| t.blocks.get(i)) { println!("block-view tid={tid} n={} exit={:?} cmd={} | {}", b.n, b.exit, b.cmd, b.output.lines().next().unwrap_or("")); } };
@@ -5464,5 +5601,162 @@ mod prod137_tests { // the sidebar header icons sit on five disjoint cells; the 
         assert!(board.contains("board_btn()") && inner.contains("board_btn()"), "both views must draw the Board toggle through board_btn()");
         assert_eq!(inner.matches("board_btn()").count(), 1, "the normal view draws Board in every theme (not only the dot look)");
         assert!(inner.matches("top_btn(3)").count() >= 1 && board.matches("top_btn(3)").count() >= 1, "both views place the picker door on the same slot");
+    }
+}
+
+#[cfg(test)]
+mod prod143_vt_tests { // the DLL really does what the selection relies on: wide cells, soft wrap, trailing blanks, scrolling
+    use super::*;
+    fn term(cols: u16, rows: u16, text: &str) -> Term { let t = Term::new(cols, rows); t.write(text.as_bytes()); t }
+    fn sel(t: &Term, a: (u16, u16), b: (u16, u16)) -> String { assert!(t.select(a, b)); t.selection_text().unwrap_or_default() }
+    #[test] fn trailing_blanks_are_dropped_and_rows_joined() {
+        let t = term(20, 5, "abc   \r\ndef\r\n");
+        assert_eq!(sel(&t, (0, 0), (19, 1)), "abc\ndef");
+        assert_eq!(sel(&t, (19, 1), (0, 0)), "abc\ndef"); // dragged backwards
+    }
+    #[test] fn wide_characters_are_never_cut() {
+        let t = term(20, 5, "a日本語b");
+        assert_eq!(sel(&t, (0, 0), (19, 0)), "a日本語b");
+        assert_eq!(sel(&t, (1, 0), (3, 0)), "日本"); // ends on the lead cell of 本
+        assert_eq!(sel(&t, (2, 0), (4, 0)), "日本"); // starts and ends on the second half
+    }
+    #[test] fn a_soft_wrapped_line_copies_as_one_line() {
+        let t = term(10, 5, "0123456789ABCDE\r\nx");
+        assert_eq!(sel(&t, (0, 0), (9, 2)), "0123456789ABCDE\nx");
+    }
+    #[test] fn the_selection_follows_the_text_as_output_scrolls() {
+        let t = term(20, 3, "one\r\ntwo\r\nthree");
+        assert_eq!(sel(&t, (0, 1), (19, 1)), "two");
+        t.write(b"\r\nfour"); // scrolls by one row
+        assert_eq!(t.selection_text().as_deref(), Some("two"));
+        assert!(t.extend_selection((19, 1))); assert_eq!(t.selection_text().as_deref(), Some("two\nthree"));
+        t.write(b"\r\n5\r\n6\r\n7");
+        assert_eq!(t.selection_text().as_deref(), Some("two\nthree")); // off screen, still the same text
+        t.clear_selection(); assert_eq!(t.selection_text(), None);
+    }
+}
+
+#[cfg(test)]
+mod prod143_tests { // the gesture and the Ctrl+C split, on the same functions the window runs
+    use super::*;
+    const C: VIRTUAL_KEY = VIRTUAL_KEY(b'C' as u16);
+    fn model() -> Model {
+        let mut m = Model::new(); m.cur = Some(1);
+        let t = Term::new(20, 5); t.write("hello world\r\n日本語".as_bytes());
+        m.terms.insert(7, TermUi { sid: 1, term: t, blocks: vec![], view: None });
+        TAREAS.with(|a| *a.borrow_mut() = vec![(7, 100.0, 50.0, 300.0, 150.0, 10.0, 20.0)]);
+        m
+    }
+    fn drag(m: &mut Model, a: (f32, f32), b: (f32, f32)) { assert!(term_sel_down(m, a.0, a.1)); term_sel_move(m, b.0, b.1); term_sel_up(m); }
+    fn ctrl_c(m: &mut Model, shift: bool, repeat: bool) -> Option<Option<String>> { term_copy_key(m, C, true, false, shift, repeat) }
+    #[test] fn ctrl_c_with_a_selection_copies_and_does_not_interrupt() {
+        let mut m = model(); drag(&mut m, (101.0, 55.0), (148.0, 55.0));
+        assert_eq!(ctrl_c(&mut m, false, false), Some(Some("hello".into())));
+        assert_eq!(term_selected(&m), None);
+        assert_eq!(ctrl_c(&mut m, false, true), Some(None)); // key repeat of the copy
+        assert_eq!(ctrl_c(&mut m, false, false), None); // a fresh press interrupts again
+        m.eat_char = None; assert_eq!(term_char(&mut m, '\u{3}'), Some(vec![3]));
+    }
+    #[test] fn a_selection_scrolled_off_screen_still_copies_the_same_text() {
+        for lines in [20, 5000] {
+            let mut m = model(); drag(&mut m, (101.0, 55.0), (148.0, 55.0));
+            m.terms[&7].term.write("\r\nnoise".repeat(lines).as_bytes());
+            assert_eq!(ctrl_c(&mut m, false, false), Some(Some("hello".into())), "after {lines} lines");
+        }
+    }
+    #[test] fn a_one_pixel_wobble_across_a_cell_border_selects_nothing() {
+        let mut m = model(); drag(&mut m, (109.5, 69.5), (110.5, 70.5));
+        assert_eq!((term_selected(&m), ctrl_c(&mut m, false, false)), (None, None));
+    }
+    #[test] fn ctrl_c_without_a_selection_is_the_interrupt_and_ctrl_shift_c_never_is() {
+        let mut m = model(); m.focus = Focus::Term(7);
+        assert_eq!(ctrl_c(&mut m, false, false), None); assert_eq!(ctrl_c(&mut m, true, false), Some(None));
+        m.eat_char = Some('\u{3}'); assert_eq!(term_char(&mut m, '\u{3}'), None); // the consumed press's WM_CHAR is dropped
+    }
+    #[test] fn ctrl_shift_c_copies_japanese_and_a_plain_click_selects_nothing() {
+        let mut m = model(); drag(&mut m, (101.0, 75.0), (290.0, 75.0));
+        assert_eq!(ctrl_c(&mut m, true, false), Some(Some("日本語".into())));
+        drag(&mut m, (105.0, 55.0), (105.0, 55.0)); assert_eq!(term_selected(&m), None);
+    }
+    #[test] fn typing_block_view_and_other_focus_end_or_ignore_the_selection() {
+        let mut m = model(); drag(&mut m, (101.0, 55.0), (148.0, 55.0));
+        assert_eq!(term_char(&mut m, 'a'), Some(b"a".to_vec())); assert_eq!(term_selected(&m), None);
+        drag(&mut m, (101.0, 55.0), (148.0, 55.0));
+        m.focus = Focus::Chat; assert_eq!((term_selected(&m), ctrl_c(&mut m, false, false)), (None, None));
+        m.focus = Focus::Term(7); m.terms.get_mut(&7).unwrap().view = Some(0); assert_eq!(term_selected(&m), None);
+    }
+}
+
+#[cfg(test)]
+mod prod144_tests { // the wheel on a pane, on the same function the window runs
+    use super::*;
+    const UP: &[u8] = b"\x1b[A";
+    fn model(lines: usize) -> Model {
+        let mut m = Model::new(); m.cur = Some(1);
+        let t = new_pane_term(20, 5);
+        for i in 0..lines { t.write(format!("\r\nrow {i}").as_bytes()); }
+        m.terms.insert(7, TermUi { sid: 1, term: t, blocks: vec![], view: None });
+        TAREAS.with(|a| *a.borrow_mut() = vec![(7, 100.0, 50.0, 300.0, 150.0, 10.0, 20.0)]);
+        m
+    }
+    fn term(m: &Model) -> &Term { &m.terms[&7].term }
+    fn wheel(m: &mut Model, n: f32) -> Vec<u8> { term_wheel(m, 150.0, 100.0, n, false).expect("on the pane").1 }
+    fn top_row(m: &Model) -> String { assert!(term(m).select((0, 0), (19, 0))); let t = term(m).selection_text().unwrap_or_default(); term(m).clear_selection(); t }
+    fn at_bottom(m: &Model) -> bool { let s = term(m).scrollbar(); s.offset + s.len == s.total }
+    fn drag_top_row(m: &mut Model) { assert!(term_sel_down(m, 101.0, 55.0)); term_sel_move(m, 290.0, 55.0); term_sel_up(m); }
+    #[test] fn wheel_reaches_old_output_and_comes_back() {
+        let mut m = model(3000);
+        assert_eq!(top_row(&m), "row 2995");
+        assert!(wheel(&mut m, 1.0).is_empty()); assert_eq!(top_row(&m), "row 2992");
+        wheel(&mut m, 100.0); assert_eq!(top_row(&m), "row 2692"); assert!(!at_bottom(&m));
+        for _ in 0..100 { wheel(&mut m, -40.0); }
+        assert!(at_bottom(&m)); assert_eq!(top_row(&m), "row 2995");
+    }
+    #[test] fn history_is_far_more_than_the_librarys_one_page() {
+        let mut m = model(3000); for _ in 0..200 { wheel(&mut m, 33.0); }
+        assert_eq!(term(&m).scrollbar().offset, 0); assert_eq!(top_row(&m), ""); // the blank row before "row 0"
+    }
+    #[test] fn output_keeps_a_scrolled_view_still_and_typing_returns_to_the_bottom() {
+        let mut m = model(100); wheel(&mut m, 2.0); let seen = top_row(&m);
+        term(&m).write(b"\r\nnew\r\nnew"); assert_eq!(top_row(&m), seen); assert!(!at_bottom(&m));
+        m.focus = Focus::Term(7); m.eat_char = Some('\u{3}'); assert_eq!(term_char(&mut m, '\u{3}'), None); assert!(!at_bottom(&m)); // a copy key sends nothing
+        assert_eq!(term_char(&mut m, 'a'), Some(b"a".to_vec())); assert!(at_bottom(&m));
+    }
+    #[test] fn touchpad_fractions_add_up() {
+        let mut m = model(100); let before = term(&m).scrollbar().offset;
+        for _ in 0..10 { wheel(&mut m, 0.1); }
+        assert!((2..=3).contains(&(before - term(&m).scrollbar().offset)));
+    }
+    #[test] fn a_selection_made_while_scrolled_copies_what_is_shown_and_survives_scrolling() {
+        let mut m = model(100); wheel(&mut m, 5.0); let seen = top_row(&m); drag_top_row(&mut m);
+        assert_eq!(m.tsel_text, seen); wheel(&mut m, 3.0); wheel(&mut m, -100.0 / 3.0);
+        assert_eq!(term_copy_key(&mut m, VIRTUAL_KEY(b'C' as u16), true, false, false, false), Some(Some(seen)));
+    }
+    #[test] fn wheel_during_a_drag_extends_into_the_history() {
+        let mut m = model(100); assert!(term_sel_down(&mut m, 101.0, 55.0)); // top row "row 95", not moved yet
+        term_wheel(&mut m, 101.0, 55.0, 1.0, false); term_sel_up(&mut m); // the pointer stays put and is now over "row 92"
+        assert_eq!(m.tsel_text, "row 92\nrow 93\nrow 94\nr");
+    }
+    #[test] fn a_band_whose_rows_left_the_history_is_dropped_but_still_copies() {
+        let mut m = model(10); m.terms[&7].term.set_scrollback(1, 1); drag_top_row(&mut m); let seen = m.tsel_text.clone(); assert!(!seen.is_empty());
+        for _ in 0..50 { term(&m).write("\r\nnoise".repeat(100).as_bytes()); }
+        term_sel_check(&mut m, 7);
+        assert_eq!(term(&m).selection_text(), None);
+        assert_eq!(term_copy_key(&mut m, VIRTUAL_KEY(b'C' as u16), true, false, false, false), Some(Some(seen)));
+    }
+    #[test] fn a_program_with_mouse_reporting_gets_the_wheel_and_shift_scrolls_history() {
+        let mut m = model(100); term(&m).write(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(wheel(&mut m, 1.0), b"\x1b[<64;6;3M"); assert_eq!(wheel(&mut m, -2.0), b"\x1b[<65;6;3M".repeat(2)); assert!(at_bottom(&m));
+        assert!(term_wheel(&mut m, 150.0, 100.0, 1.0, true).unwrap().1.is_empty()); assert!(!at_bottom(&m));
+    }
+    #[test] fn the_alternate_screen_gets_arrow_keys() {
+        let mut m = model(100); term(&m).write(b"\x1b[?1049h");
+        assert_eq!(wheel(&mut m, 1.0), UP.repeat(3));
+    }
+    #[test] fn off_the_pane_and_block_view_are_left_to_the_chat() {
+        let mut m = model(100);
+        assert!(term_wheel(&mut m, 40.0, 100.0, 1.0, false).is_none());
+        TAREAS.with(|a| a.borrow_mut().clear()); // a pane in block view is not registered
+        assert!(term_wheel(&mut m, 150.0, 100.0, 1.0, false).is_none());
     }
 }
